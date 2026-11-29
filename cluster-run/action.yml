@@ -109,10 +109,12 @@ inputs:
       (maps to securityContext.capabilities.add, comma-separated); cpus: "8" / "1.5" / "500m"
       (alias cpu, maps to container resources.limits.cpu); memory: "64Gi" / "64g" (maps to container
       resources.limits.memory; Docker lowercase units b/k/m/g/t are converted using base 1024 to bytes/Ki/Mi/Gi/Ti).
-      When cpus/memory are unset, values are calculated from the card count: ZW-M890P uses 31 cores and 256Gi per card,
-      OAM-810E and its ZW-810E equivalent use 11 cores and 112Gi per card; OAM-810E is assumed when node_selector omits board-type.
-      Explicit values override the corresponding defaults. Unlisted keys are ignored (K8s has no container-level swap limit;
-      memory_swap is unsupported).
+      When cpus/memory are unset, values are calculated from the card count and then capped: ZW-M890P uses 31 cores and
+      256Gi per card (memory capped at 2048Gi); OAM-810E and its ZW-810E equivalent use 11 cores and 112Gi per card with
+      memory capped at min(cards*112, 1600)Gi, staying below the ~1743Gi allocatable on the smallest 810E node so a
+      16-card whole-node job does not deadlock gang scheduling; OAM-810E is assumed when node_selector omits board-type.
+      Explicit values override the corresponding defaults (the memory cap applies only to the auto-computed default).
+      Unlisted keys are ignored (K8s has no container-level swap limit; memory_swap is unsupported).
     required: false
     default: ''
   artifact_paths:

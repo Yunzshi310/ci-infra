@@ -1890,7 +1890,7 @@ class LifecycleTests(unittest.TestCase):
                     self.assertEqual(spec["nodeSelector"], {"board-type": expected_board, "pool": "fixture"})
                     resources = spec["containers"][0]["resources"]
                     self.assertEqual(resources["limits"]["cpu"], str(min(cards * 11, 176)))
-                    self.assertEqual(resources["limits"]["memory"], str(min(cards * 112, 1792)) + "Gi")
+                    self.assertEqual(resources["limits"]["memory"], str(min(cards * 112, 1600)) + "Gi")
                     for key in ("limits", "requests"):
                         self.assertEqual(resources[key]["alibabacloud.com/ppu"], str(cards))
 

@@ -480,7 +480,11 @@ if [ -z "$MEMORY" ]; then
       ;;
     OAM-810E|ZW-810E|"")
       MEMORY_PER_PPU_GI=112
-      MEMORY_MAX_GI=1792
+      # Cap below the 1792Gi physical memory of 810E nodes: kubelet system-reserved
+      # leaves ~1743Gi allocatable, so a 16-card whole-node job requesting 1792Gi
+      # never fits and gang scheduling deadlocks. 1600Gi leaves headroom on the
+      # smallest 810E node while partial-node jobs (<=14 cards) stay unchanged.
+      MEMORY_MAX_GI=1600
       ;;
     *)
       log_error "node_selector: unknown board-type '${BOARD_TYPE}'; cannot determine default memory; set container_options.memory explicitly"
