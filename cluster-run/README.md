@@ -125,11 +125,39 @@ that name. Existing destinations are kept as-is, while missing paths are warning
 | `artifact_paths` | no | | Extra paths (one per line) staged with the source |
 | `job_suffix` | no | | Readable segment of resource names; a unique hash is always appended |
 | `dmesg_policy` | no | `never` | No logs with `never`; either `on_failure` or `always` enables collection, printing and NAS storage |
+| `log_dir` | no | | Runner-local absolute directory outside `GITHUB_WORKSPACE` for private staging/scheduler/worker logs and `pod-status.json` |
 
 Changing `cleanup_policy` cannot keep pods or other job resources, which are removed
 for all terminal states. The current implementation treats `on_failure` exactly like
 `always`: kernel logs also remain on NAS after successful execution, not just after
 an error, deadline or cancellation.
+
+### `log_dir`
+
+For public repositories that cannot print internal cluster paths, node names, or raw
+worker output to the workflow console, set `log_dir` to an absolute directory outside
+`GITHUB_WORKSPACE` (and outside its resolved physical path). Because GitHub Actions prints
+non-secret action inputs in step headers, public-repository callers should source
+`log_dir` from a GitHub secret or emit `::add-mask::` before invoking this action:
+
+- Detailed step output is redirected into `log_dir`: `setup-<run_id>-<attempt>-<pid>.log`
+  for `Setup kubectl`, and per-job files under `${log_dir}/${job_name}/` (`stage.log`,
+  `submit.log`, `monitor.log`, `cleanup.log`, `summary.log`, and when
+  `dmesg_policy != 'never'`, `dmesg.log`).
+- Console output is reduced to minimal `[cluster-run] phase=...` status lines plus
+  periodic keepalive lines during scheduling and monitoring (`CLUSTER_RUN_KEEPALIVE_SECONDS`,
+  default `300`).
+- Internal step handoffs (`SOURCE_STAGE_DIR`, `MASTER_RUNTIME_DIR`, and `QUEUE_REASON`) are
+  stored in per-job private state (plus a runner-local fallback under `RUNNER_TEMP`) rather
+  than exported to outer `GITHUB_ENV` or public step outputs. If log storage becomes
+  unavailable before cleanup, `cleanup` still deletes cluster resources and deterministically
+  recovers and removes the current run's NAS staging archive.
+- Before worker pods are deleted, `cleanup` writes worker-0 pod status to
+  `${log_dir}/${job_name}/pod-status.json`.
+- Public Action `outputs.*` (`job_name`, `job_status`, `duration_seconds`,
+  `queue_duration_seconds`, `occupied_ppu_card_hours`, `execution_ppu_card_hours`,
+  `task_pods`, `task_racks`) and `/wl_nas/devops/ppu-dashboard/tasks/` dashboard task
+  records remain unchanged.
 
 ### `rack_policy`
 

@@ -4,10 +4,12 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 
 
@@ -137,9 +139,14 @@ class StagingTests(unittest.TestCase):
                               env=env or self.env, text=True, capture_output=True, timeout=30)
 
     def stage(self, paths=""):
-        env = dict(self.env, ARTIFACT_PATHS=paths)
-        script = self.step("Stage source to NAS").replace("/wl_nas/devops", str(self.nas))
-        script = script.replace("/tmp/source-", str(self.root / "source-"))
+        env = dict(
+            self.env,
+            ARTIFACT_PATHS=paths,
+            GITHUB_ACTION_PATH=str(ACTION),
+            CLUSTER_RUN_NAS_DEVOPS_DIR=str(self.nas),
+            CLUSTER_RUN_STAGE_TMP_PREFIX=str(self.root / "source-"),
+        )
+        script = self.step("Stage source to NAS")
         return self.shell(script, env)
 
     def staged(self):
@@ -417,7 +424,7 @@ class StagingTests(unittest.TestCase):
         existing = {"nnodes", "nproc_per_node", "command", "image", "namespace", "timeout_minutes",
                     "host_volumes", "extra_env", "master_port", "cleanup_policy", "source_dir",
                     "node_selector", "container_options", "artifact_paths", "job_suffix", "dmesg_policy",
-                    "rack_policy", "rack_count"}
+                    "rack_policy", "rack_count", "log_dir"}
         self.assertEqual(set(self.action["inputs"]) - existing, {"launch_mode", "setup_command", "ssh_port"})
         for key, default in (("launch_mode", "each-node"), ("setup_command", ""), ("ssh_port", "2222")):
             self.assertEqual(str(self.action["inputs"][key]["default"]), default)
@@ -732,6 +739,734 @@ class StagingTests(unittest.TestCase):
         for script in scripts:
             result = subprocess.run([self.bash, "-n"], input=script, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_log_dir_input_contract_and_step_wiring(self):
+        log_input = self.action["inputs"]["log_dir"]
+        self.assertEqual(log_input["default"], "")
+        self.assertIs(log_input.get("required", False), False)
+        steps = {step["name"]: step for step in self.action["runs"]["steps"] if "name" in step}
+        expected_steps = [
+            "Setup kubectl",
+            "Validate inputs and check PodGroup CRD",
+            "Stage source to NAS",
+            "Cleanup resources",
+            "Print PPU usage summary",
+            "Print dmesg logs",
+        ]
+        submit_step = next(step for step in self.action["runs"]["steps"] if step.get("id") == "submit")
+        monitor_step = next(step for step in self.action["runs"]["steps"] if step.get("id") == "monitor")
+        for step in [steps[name] for name in expected_steps] + [submit_step, monitor_step]:
+            self.assertEqual(step["env"]["INPUT_LOG_DIR"], "${{ inputs.log_dir }}")
+        self.assertIn("with-log-dir.sh\" stage stage.log --", steps["Stage source to NAS"]["run"])
+        self.assertIn("stage-source.sh", steps["Stage source to NAS"]["run"])
+        self.assertIn("with-log-dir.sh\" submit submit.log --keepalive --", submit_step["run"])
+        self.assertIn("with-log-dir.sh\" monitor monitor.log --keepalive --", monitor_step["run"])
+        self.assertIn("with-log-dir.sh\" cleanup cleanup.log --", steps["Cleanup resources"]["run"])
+        self.assertIn("with-log-dir.sh\" summary summary.log --", steps["Print PPU usage summary"]["run"])
+        self.assertIn("with-log-dir.sh\" dmesg dmesg.log --", steps["Print dmesg logs"]["run"])
+        self.assertEqual(steps["Cleanup resources"]["env"]["GITHUB_RUN_ID"], "${{ github.run_id }}")
+        self.assertEqual(steps["Cleanup resources"]["env"]["GITHUB_RUN_ATTEMPT"], "${{ github.run_attempt }}")
+        for step in self.action["runs"]["steps"]:
+            inline = step.get("run", "")
+            self.assertNotIn("/wl_nas", inline)
+            self.assertNotIn("/nas_aisw", inline)
+
+    def test_setup_kubectl_redirects_server_diagnostics_when_log_dir_set(self):
+        resolved_root = self.root.resolve()
+        log_dir = resolved_root / "setup-logs"
+        log_dir.mkdir(mode=0o700)
+        script = self.setup_script()
+        host = self.root / "opt" / "bin"
+        host.mkdir(parents=True)
+        fake_kube = host / "kubectl"
+        fake_kube.write_text(
+            "#!/bin/sh\n"
+            "echo 'api.fixture.internal client/server stdout'\n"
+            "echo 'api.fixture.internal client/server stderr' >&2\n"
+            "exit 0\n"
+        )
+        fake_kube.chmod(0o755)
+        res = self.shell(
+            script,
+            dict(self.env, GITHUB_ACTION_PATH=str(ACTION), INPUT_LOG_DIR=str(log_dir)),
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn("api.fixture.internal", res.stdout + res.stderr)
+        self.assertEqual(
+            res.stdout.splitlines(),
+            ["[cluster-run] phase=setup status=started", "[cluster-run] phase=setup status=completed"],
+        )
+        self.assertEqual(res.stderr, "")
+        setup_logs = sorted(log_dir.glob("setup-1234-1-*.log"))
+        self.assertEqual(len(setup_logs), 1)
+        setup_text = setup_logs[0].read_text()
+        self.assertIn("api.fixture.internal client/server stdout", setup_text)
+        self.assertIn("api.fixture.internal client/server stderr", setup_text)
+        self.assertEqual(setup_logs[0].stat().st_mode & 0o777, 0o600)
+
+        # Failing to open setup-<run>-<attempt>-<pid>.log emits a path-free ::error:: without leaking log_dir.
+        fail_wrapper = (
+            'touch "$INPUT_LOG_DIR/setup-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$$.log"\n'
+            'chmod 0444 "$INPUT_LOG_DIR/setup-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$$.log"\n'
+            + script
+        )
+        (self.bin / "touch").symlink_to(shutil.which("touch"))
+        fail_res = self.shell(
+            fail_wrapper,
+            dict(self.env, GITHUB_ACTION_PATH=str(ACTION), INPUT_LOG_DIR=str(log_dir)),
+        )
+        self.assertNotEqual(fail_res.returncode, 0)
+        self.assertIn("::error::Unable to open setup log file", fail_res.stdout + fail_res.stderr)
+        self.assertNotIn(str(log_dir), fail_res.stdout + fail_res.stderr)
+
+    def test_preflight_validates_log_dir_without_cluster_side_effects(self):
+        self.fake("kubectl")
+        self.fake("timeout")
+        script = self.step("Validate inputs and check PodGroup CRD")
+        resolved_root = self.root.resolve()
+        outside = resolved_root / "private-logs" / "nested"
+        symlink_dir = resolved_root / "symlink-logs"
+        symlink_dir.symlink_to(resolved_root)
+        regular_file = resolved_root / "not-a-dir"
+        regular_file.write_text("file\n")
+        phys_ws = resolved_root / "phys-workspace"
+        phys_ws.mkdir()
+        link_ws = resolved_root / "link-workspace"
+        link_ws.symlink_to(phys_ws)
+        env = dict(self.env, INPUT_IMAGE="fixture:latest", INPUT_COMMAND="exit 0", INPUT_NNODES="0",
+                   INPUT_LAUNCH_MODE="each-node", INPUT_SSH_PORT="2222", INPUT_SETUP_COMMAND="",
+                   GITHUB_WORKSPACE=str(self.workspace.resolve()))
+        cases = (
+            ("", 0),
+            (str(outside), 0),
+            ("relative-logs", 1),
+            ("/", 1),
+            ("/tmp/../logs", 1),
+            ("/tmp/./logs", 1),
+            ("line1\n/tmp/logs", 1),
+            ("/tmp/tab\tlogs", 1),
+            (str(self.workspace.resolve()), 1),
+            (str(self.workspace.resolve() / "logs"), 1),
+            (str(symlink_dir), 1),
+            (str(symlink_dir / "child"), 1),
+            (str(regular_file), 1),
+            (str(regular_file / "child"), 1),
+        )
+        for candidate, expected in cases:
+            with self.subTest(log_dir=candidate):
+                result = self.shell(script, dict(env, INPUT_LOG_DIR=candidate))
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                if expected:
+                    self.assertIn("::error::", result.stdout + result.stderr)
+        sym_ws_res = self.shell(
+            script,
+            dict(env, GITHUB_WORKSPACE=str(link_ws), INPUT_LOG_DIR=str(phys_ws / "private")),
+        )
+        self.assertNotEqual(sym_ws_res.returncode, 0)
+        self.assertIn("GITHUB_WORKSPACE", sym_ws_res.stdout + sym_ws_res.stderr)
+
+        no_py_bin = resolved_root / "preflight-no-py"
+        no_py_bin.mkdir()
+        for tool in ("mkdir", "rm", "sed", "tr", "kubectl", "timeout"):
+            found = shutil.which(tool)
+            if found:
+                (no_py_bin / tool).symlink_to(found)
+        no_py_res = self.shell(
+            script,
+            dict(env, PATH=str(no_py_bin), INPUT_LOG_DIR=str(outside)),
+        )
+        self.assertNotEqual(no_py_res.returncode, 0)
+        self.assertIn("python3 is required", no_py_res.stdout + no_py_res.stderr)
+        self.assertFalse(outside.exists(), "Preflight must not create log_dir")
+        self.assertFalse((self.root / "calls.jsonl").exists(), "Standalone preflight must not contact a cluster")
+
+    def test_stage_with_log_dir_keeps_console_and_github_env_private(self):
+        resolved_root = self.root.resolve()
+        resolved_nas = resolved_root / "nas-resolved"
+        resolved_nas.mkdir()
+        log_dir = resolved_root / "private-stage-logs"
+        script = self.step("Stage source to NAS")
+        (self.workspace / "tracked.txt").write_text("stage-fixture\n")
+        env = dict(
+            self.env,
+            ARTIFACT_PATHS="",
+            GITHUB_ACTION_PATH=str(ACTION),
+            GITHUB_ENV=str(resolved_root / "outer-env"),
+            GITHUB_WORKSPACE=str(self.workspace.resolve()),
+            RUNNER_TEMP=str(resolved_root / "runner-temp"),
+            CLUSTER_RUN_NAS_DEVOPS_DIR=str(resolved_nas),
+            CLUSTER_RUN_STAGE_TMP_PREFIX=str(resolved_root / "source-"),
+            INPUT_LOG_DIR=str(log_dir),
+        )
+        (resolved_root / "runner-temp").mkdir()
+        result = self.shell(script, env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertEqual(
+            result.stdout.splitlines(),
+            ["[cluster-run] phase=stage status=started", "[cluster-run] phase=stage status=completed"],
+        )
+        self.assertEqual(result.stderr, "")
+        self.assertNotIn(str(resolved_nas), combined)
+        self.assertNotIn("source.tar.gz", combined)
+        self.assertFalse((resolved_root / "outer-env").exists(), "Outer GITHUB_ENV must remain untouched")
+        staged = resolved_nas / "1234-1" / "fixture-job" / "source.tar.gz"
+        self.assertTrue(staged.is_file())
+        job_log_dir = log_dir / "fixture-job"
+        self.assertEqual((job_log_dir / ".state" / "source_stage_dir").read_text(), str(staged))
+        stage_log = (job_log_dir / "stage.log").read_text()
+        self.assertIn(str(staged), stage_log)
+        self.assertEqual((job_log_dir / ".state" / "source_stage_dir").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((job_log_dir / "stage.log").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(staged.stat().st_mode & 0o777, 0o644)
+        with tarfile.open(staged) as archive:
+            self.assertIn("./tracked.txt", archive.getnames())
+
+        # Failure inside Stage source to NAS writes stderr diagnostics to stage.log only,
+        # emits ::error:: to console, and clears per-job source_stage_dir state.
+        err_tar_dir = resolved_root / "err-tar-bin"
+        err_tar_dir.mkdir()
+        err_tar = err_tar_dir / "tar"
+        err_tar.write_text(
+            "#!/bin/sh\n"
+            "echo 'tar: /private/nas/secret.tar: Cannot open' >&2\n"
+            "exit 23\n"
+        )
+        err_tar.chmod(0o755)
+        failed = self.shell(script, dict(env, PATH=str(err_tar_dir) + os.pathsep + env["PATH"]))
+        self.assertEqual(failed.returncode, 23, failed.stdout + failed.stderr)
+        self.assertNotIn("/private/nas/secret.tar", failed.stdout + failed.stderr)
+        self.assertIn("::error::[cluster-run] phase=stage status=failed rc=23", failed.stdout + failed.stderr)
+        self.assertIn("tar: /private/nas/secret.tar: Cannot open", (job_log_dir / "stage.log").read_text())
+        self.assertFalse((job_log_dir / ".state" / "source_stage_dir").exists())
+
+    def test_with_log_dir_wrapper_redacts_streams_snapshots_pod_and_forwards_signals(self):
+        resolved_root = self.root.resolve()
+        wrapper_script = str(ACTION / "scripts" / "with-log-dir.sh")
+        passthrough = subprocess.run(
+            [self.bash, wrapper_script, "submit", "submit.log", "--",
+             self.bash, "-c", "printf 'transparent-stdout\\n'"],
+            env={**self.env, "INPUT_LOG_DIR": ""},
+            text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(passthrough.returncode, 0, passthrough.stderr)
+        self.assertEqual(passthrough.stdout, "transparent-stdout\n")
+
+        log_dir = resolved_root / "private-run-logs"
+        log_dir.mkdir(mode=0o700)
+        job_dir = log_dir / "fixture-job"
+        state_dir = job_dir / ".state"
+        state_dir.mkdir(parents=True, mode=0o700)
+        staged = resolved_root / "staged" / "source.tar.gz"
+        staged.parent.mkdir(mode=0o700)
+        staged.write_bytes(b"tarball")
+        (state_dir / "source_stage_dir").write_text(str(staged))
+        (state_dir / "source_stage_dir").chmod(0o600)
+        gha_out = resolved_root / "gha-output"
+        gha_out.write_text("")
+        private_marker = "/private-fixture/path node-fixture-01"
+
+        self.fake("timeout")
+        (self.bin / "kubectl").write_text(
+            "#!/usr/bin/env bash\n"
+            "if [ \"$1\" = get ] && [ \"$2\" = pods ] && [ \"$3\" = fixture-job-worker-0 ]; then\n"
+            "  printf '{\"metadata\":{\"name\":\"fixture-job-worker-0\"},\"status\":{\"containerStatuses\":[{\"name\":\"worker\",\"imageID\":\"docker-pullable://example.invalid/runtime@sha256:%064d\"}]}}\\n' 0\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 1\n"
+        )
+        (self.bin / "kubectl").chmod(0o755)
+
+        fake_monitor = resolved_root / "fake-monitor.sh"
+        fake_monitor.write_text(
+            "#!/usr/bin/env bash\n"
+            "echo \"worker secret: $PRIVATE_MARKER stage=$SOURCE_STAGE_DIR\" >&1\n"
+            "echo \"worker stderr: $PRIVATE_MARKER\" >&2\n"
+            "umask > \"$INPUT_LOG_DIR/child-umask.txt\"\n"
+            "touch \"$INPUT_LOG_DIR/child-file.txt\"\n"
+            "sleep 1.4\n"
+            "echo 'job_status=succeeded' >> \"$GITHUB_OUTPUT\"\n"
+        )
+        fake_monitor.chmod(0o755)
+
+        stale_stage = resolved_root / "stale" / "1233-1" / "source.tar.gz"
+        stale_stage.parent.mkdir(parents=True, mode=0o700)
+        stale_stage.write_bytes(b"stale")
+        runner_temp = resolved_root / "runner-temp"
+        runner_temp.mkdir(exist_ok=True)
+        run_env = {
+            **self.env,
+            "INPUT_LOG_DIR": str(log_dir),
+            "INPUT_NAMESPACE": "ppu-sched",
+            "JOB_NAME": "fixture-job",
+            "RUNNER_TEMP": str(runner_temp),
+            "SOURCE_STAGE_DIR": str(stale_stage),
+            "GITHUB_OUTPUT": str(gha_out),
+            "PRIVATE_MARKER": private_marker,
+            "CLUSTER_RUN_KEEPALIVE_SECONDS": "1",
+        }
+        monitor_res = subprocess.run(
+            [self.bash, "-c", f"umask 0022 && exec {shlex.quote(self.bash)} {shlex.quote(wrapper_script)} monitor monitor.log --keepalive -- {shlex.quote(str(fake_monitor))}"],
+            env=run_env, text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(monitor_res.returncode, 0, monitor_res.stdout + monitor_res.stderr)
+        combined = monitor_res.stdout + monitor_res.stderr
+        self.assertNotIn(private_marker, combined)
+        self.assertNotIn(str(staged), combined)
+        self.assertIn("[cluster-run] phase=monitor status=started", monitor_res.stdout)
+        self.assertIn("[cluster-run] keepalive phase=monitor elapsed_s=1", monitor_res.stdout)
+        self.assertIn("[cluster-run] phase=monitor status=completed", monitor_res.stdout)
+        monitor_log = (job_dir / "monitor.log").read_text()
+        self.assertIn(private_marker, monitor_log)
+        self.assertIn(f"stage={staged}", monitor_log)
+        self.assertNotIn(str(stale_stage), monitor_log)
+        self.assertEqual((log_dir / "child-umask.txt").read_text().strip(), "0022")
+        self.assertEqual((log_dir / "child-file.txt").stat().st_mode & 0o777, 0o644)
+        self.assertEqual((job_dir / "monitor.log").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(log_dir.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(job_dir.stat().st_mode & 0o777, 0o700)
+        self.assertIn("job_status=succeeded", gha_out.read_text())
+
+        fake_cleanup = resolved_root / "fake-cleanup.sh"
+        fake_cleanup.write_text(
+            "#!/usr/bin/env bash\n"
+            "test -s \"$INPUT_LOG_DIR/fixture-job/pod-status.json\"\n"
+            "echo \"cleanup secret: $PRIVATE_MARKER\"\n"
+            "rm -f -- \"$SOURCE_STAGE_DIR\"\n"
+        )
+        fake_cleanup.chmod(0o755)
+        cleanup_res = subprocess.run(
+            [self.bash, wrapper_script, "cleanup", "cleanup.log", "--", str(fake_cleanup)],
+            env=run_env, text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(cleanup_res.returncode, 0, cleanup_res.stdout + cleanup_res.stderr)
+        self.assertNotIn(private_marker, cleanup_res.stdout + cleanup_res.stderr)
+        self.assertTrue((job_dir / "pod-status.json").is_file())
+        self.assertTrue(stale_stage.is_file(), "Stale outer SOURCE_STAGE_DIR must not be touched")
+        pod_doc = json.loads((job_dir / "pod-status.json").read_text())
+        self.assertEqual(pod_doc["metadata"]["name"], "fixture-job-worker-0")
+        self.assertFalse((state_dir / "source_stage_dir").exists())
+
+        # Reused job directory: failed worker-0 query removes prior pod-status.json, and unopenable
+        # cleanup.log (pre-existing directory) must still run cleanup.sh.
+        missing_job_dir = log_dir / "missing-job"
+        missing_job_dir.mkdir(mode=0o700)
+        (missing_job_dir / "pod-status.json").write_text('{"stale":true}\n')
+        (missing_job_dir / "cleanup.log").mkdir()
+        cleanup_called = resolved_root / "cleanup-called"
+        fake_cleanup_fallback = resolved_root / "fake-cleanup-fallback.sh"
+        fake_cleanup_fallback.write_text(
+            "#!/usr/bin/env bash\n"
+            f"echo deleted > {shlex.quote(str(cleanup_called))}\n"
+        )
+        fake_cleanup_fallback.chmod(0o755)
+        res_fallback = subprocess.run(
+            [self.bash, wrapper_script, "cleanup", "cleanup.log", "--", str(fake_cleanup_fallback)],
+            env={**run_env, "JOB_NAME": "missing-job"},
+            text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(res_fallback.returncode, 0, res_fallback.stdout + res_fallback.stderr)
+        self.assertTrue(cleanup_called.is_file())
+        self.assertFalse((missing_job_dir / "pod-status.json").exists())
+        self.assertIn("::warning::", res_fallback.stdout)
+        self.assertNotIn(str(log_dir), res_fallback.stdout + res_fallback.stderr)
+        (missing_job_dir / "cleanup.log").rmdir()
+
+        # Without .stage-env, SOURCE_STAGE_DIR must still be cleared (never inherit stale_stage),
+        # and even an invalid/unopenable log_dir during cleanup must still invoke cleanup.sh.
+        hermetic_file = resolved_root / "hermetic-stage-env.txt"
+        fake_hermetic_cleanup = resolved_root / "fake-hermetic-cleanup.sh"
+        fake_hermetic_cleanup.write_text(
+            "#!/usr/bin/env bash\n"
+            f"printf '%s\\n' \"${{SOURCE_STAGE_DIR:-}}\" > {shlex.quote(str(hermetic_file))}\n"
+        )
+        fake_hermetic_cleanup.chmod(0o755)
+        bad_cleanup_dir = resolved_root / "not-a-log-dir"
+        bad_cleanup_dir.write_text("file\n")
+        res_bad_dir = subprocess.run(
+            [self.bash, wrapper_script, "cleanup", "cleanup.log", "--", str(fake_hermetic_cleanup)],
+            env={**run_env, "INPUT_LOG_DIR": str(bad_cleanup_dir), "JOB_NAME": "missing-job"},
+            text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(res_bad_dir.returncode, 0, res_bad_dir.stdout + res_bad_dir.stderr)
+        self.assertEqual(hermetic_file.read_text(), "\n")
+        self.assertTrue(stale_stage.is_file())
+        self.assertIn("::warning::", res_bad_dir.stdout)
+        self.assertNotIn(str(bad_cleanup_dir), res_bad_dir.stdout + res_bad_dir.stderr)
+
+        # rm failure on pod-status.json during cleanup must still execute cleanup.sh.
+        rm_fail_bin = resolved_root / "rm-fail-bin"
+        rm_fail_bin.mkdir()
+        fake_rm = rm_fail_bin / "rm"
+        fake_rm.write_text("#!/usr/bin/env bash\nexit 1\n")
+        fake_rm.chmod(0o755)
+        rm_cleanup_done = resolved_root / "rm-cleanup-done"
+        fake_rm_cleanup = resolved_root / "fake-rm-cleanup.sh"
+        fake_rm_cleanup.write_text(
+            "#!/usr/bin/env bash\n"
+            f"echo cleaned > {shlex.quote(str(rm_cleanup_done))}\n"
+        )
+        fake_rm_cleanup.chmod(0o755)
+        res_rm_fail = subprocess.run(
+            [self.bash, wrapper_script, "cleanup", "cleanup.log", "--", str(fake_rm_cleanup)],
+            env={**run_env, "PATH": str(rm_fail_bin) + os.pathsep + run_env["PATH"], "JOB_NAME": "missing-job"},
+            text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(res_rm_fail.returncode, 0, res_rm_fail.stdout + res_rm_fail.stderr)
+        self.assertTrue(rm_cleanup_done.is_file())
+
+        # Missing python3 fails closed on non-cleanup phases and still runs cleanup.
+        no_py_bin = resolved_root / "no-py-bin"
+        no_py_bin.mkdir()
+        for tool in ("mkdir", "chmod", "rm", "mv", "timeout", "kubectl", "bash"):
+            found = shutil.which(tool, path=run_env["PATH"])
+            if found:
+                (no_py_bin / tool).symlink_to(found)
+        no_py_submit = subprocess.run(
+            [self.bash, wrapper_script, "submit", "submit.log", "--", self.bash, "-c", "echo ok"],
+            env={**run_env, "PATH": str(no_py_bin)},
+            text=True, capture_output=True, timeout=15,
+        )
+        self.assertNotEqual(no_py_submit.returncode, 0)
+        self.assertIn("python3 is required", no_py_submit.stderr)
+        no_py_cleanup_done = resolved_root / "no-py-cleanup-done"
+        fake_no_py_cleanup = resolved_root / "fake-no-py-cleanup.sh"
+        fake_no_py_cleanup.write_text(
+            "#!/usr/bin/env bash\n"
+            f"echo cleaned > {shlex.quote(str(no_py_cleanup_done))}\n"
+        )
+        fake_no_py_cleanup.chmod(0o755)
+        no_py_cleanup = subprocess.run(
+            [self.bash, wrapper_script, "cleanup", "cleanup.log", "--", str(fake_no_py_cleanup)],
+            env={**run_env, "PATH": str(no_py_bin), "JOB_NAME": "missing-job"},
+            text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(no_py_cleanup.returncode, 0, no_py_cleanup.stdout + no_py_cleanup.stderr)
+        self.assertTrue(no_py_cleanup_done.is_file())
+        self.assertIn("::warning::", no_py_cleanup.stdout)
+
+        # Pre-existing 0644 log file is tightened to 0600 on write.
+        pre_log = job_dir / "summary.log"
+        pre_log.write_text("old\n")
+        pre_log.chmod(0o644)
+        tighten_res = subprocess.run(
+            [self.bash, wrapper_script, "summary", "summary.log", "--", self.bash, "-c", "echo ok"],
+            env=run_env, text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(tighten_res.returncode, 0, tighten_res.stdout + tighten_res.stderr)
+        self.assertEqual(pre_log.stat().st_mode & 0o777, 0o600)
+
+        # chmod 0700 failure fails closed on non-cleanup phases.
+        fail_chmod = resolved_root / "fail-chmod"
+        fail_chmod.mkdir()
+        fake_chmod = resolved_root / "chmod-bin" / "chmod"
+        fake_chmod.parent.mkdir()
+        fake_chmod.write_text("#!/usr/bin/env bash\nexit 1\n")
+        fake_chmod.chmod(0o755)
+        chmod_res = subprocess.run(
+            [self.bash, wrapper_script, "--init-dir"],
+            env={**self.env, "PATH": str(fake_chmod.parent) + os.pathsep + self.env["PATH"],
+                 "INPUT_LOG_DIR": str(fail_chmod)},
+            text=True, capture_output=True, timeout=15,
+        )
+        self.assertNotEqual(chmod_res.returncode, 0)
+        self.assertIn("0700", chmod_res.stderr)
+
+        # SIGTERM during pod-status.json snapshot interrupts snapshot only and still runs cleanup.sh.
+        snap_sync = resolved_root / "snap-started"
+        snap_cleanup_done = resolved_root / "snap-cleanup-done"
+        slow_kubectl = resolved_root / "slow-bin" / "kubectl"
+        slow_kubectl.parent.mkdir()
+        slow_kubectl.write_text(
+            "#!/usr/bin/env bash\n"
+            f"echo started > {shlex.quote(str(snap_sync))}\n"
+            "sleep 5\n"
+        )
+        slow_kubectl.chmod(0o755)
+        (resolved_root / "slow-bin" / "timeout").symlink_to(self.bin / "timeout")
+        fake_snap_cleanup = resolved_root / "fake-snap-cleanup.sh"
+        fake_snap_cleanup.write_text(
+            "#!/usr/bin/env bash\n"
+            f"echo cleaned > {shlex.quote(str(snap_cleanup_done))}\n"
+        )
+        fake_snap_cleanup.chmod(0o755)
+        snap_proc = subprocess.Popen(
+            [self.bash, wrapper_script, "cleanup", "cleanup.log", "--", str(fake_snap_cleanup)],
+            env={**run_env, "PATH": str(slow_kubectl.parent) + os.pathsep + run_env["PATH"]},
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not snap_sync.is_file():
+            time.sleep(0.05)
+        snap_proc.send_signal(signal.SIGTERM)
+        snap_out, snap_err = snap_proc.communicate(timeout=10)
+        self.assertEqual(snap_proc.returncode, 0, snap_out + snap_err)
+        self.assertTrue(snap_cleanup_done.is_file(), "cleanup.sh must still run after SIGTERM during snapshot")
+
+        # Both SIGTERM and SIGINT must reach trapped Bash child script and propagate rc=42.
+        for sig, label in ((signal.SIGTERM, "term"), (signal.SIGINT, "int")):
+            with self.subTest(signal=label):
+                sig_marker = resolved_root / f"sig-child-done-{label}"
+                sig_log_name = f"sig-{label}.log"
+                fake_sig = resolved_root / f"fake-signal-{label}.sh"
+                fake_sig.write_text(
+                    "#!/usr/bin/env bash\n"
+                    f"trap 'echo {label} > {shlex.quote(str(sig_marker))}; exit 42' TERM INT\n"
+                    "echo ready\n"
+                    "while true; do sleep 1; done\n"
+                    "exit 7\n"
+                )
+                fake_sig.chmod(0o755)
+                sig_proc = subprocess.Popen(
+                    [self.bash, wrapper_script, "submit", sig_log_name, "--keepalive", "--", str(fake_sig)],
+                    env=run_env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    p = job_dir / sig_log_name
+                    if p.is_file() and "ready" in p.read_text():
+                        break
+                    time.sleep(0.05)
+                sig_proc.send_signal(sig)
+                sig_out, sig_err = sig_proc.communicate(timeout=10)
+                self.assertEqual(sig_proc.returncode, 42, sig_out + sig_err)
+                self.assertTrue(sig_marker.is_file())
+                self.assertIn("[cluster-run] phase=submit status=cancelled rc=42", sig_out)
+
+    def test_with_log_dir_concurrent_jobs_isolation_and_private_handoffs(self):
+        resolved_root = self.root.resolve()
+        resolved_nas = resolved_root / "nas-concurrent"
+        resolved_nas.mkdir()
+        log_dir = resolved_root / "shared-log-dir"
+        runner_temp = resolved_root / "runner-temp"
+        runner_temp.mkdir()
+        wrapper_script = str(ACTION / "scripts" / "with-log-dir.sh")
+        stage_script = str(ACTION / "scripts" / "stage-source.sh")
+        (self.workspace / "tracked.txt").write_text("concurrent-fixture\n")
+
+        self.fake("timeout")
+        (self.bin / "kubectl").write_text(
+            "#!/usr/bin/env bash\n"
+            "if [ \"$1\" = get ] && [ \"$2\" = pods ]; then\n"
+            "  printf '{\"metadata\":{\"name\":\"%s\"},\"status\":{\"containerStatuses\":[]}}\\n' \"$3\"\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 1\n"
+        )
+        (self.bin / "kubectl").chmod(0o755)
+
+        def base_env(job_name, run_id, out_path):
+            return {
+                **self.env,
+                "INPUT_LOG_DIR": str(log_dir),
+                "INPUT_NAMESPACE": "ppu-sched",
+                "JOB_NAME": job_name,
+                "GITHUB_RUN_ID": str(run_id),
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_OUTPUT": str(out_path),
+                "GITHUB_ENV": str(resolved_root / f"outer-env-{job_name}"),
+                "GITHUB_WORKSPACE": str(self.workspace.resolve()),
+                "RUNNER_TEMP": str(runner_temp),
+                "CLUSTER_RUN_NAS_DEVOPS_DIR": str(resolved_nas),
+                "CLUSTER_RUN_STAGE_TMP_PREFIX": str(resolved_root / "source-"),
+            }
+
+        out_a = resolved_root / "out-a"
+        out_b = resolved_root / "out-b"
+        out_a.write_text("")
+        out_b.write_text("")
+        env_a = base_env("job-a", 2001, out_a)
+        env_b = base_env("job-b", 2002, out_b)
+
+        # Interleave stage for job-a then job-b in the same INPUT_LOG_DIR.
+        self.assertEqual(subprocess.run(
+            [self.bash, wrapper_script, "stage", "stage.log", "--", self.bash, stage_script],
+            env=env_a, text=True, capture_output=True, timeout=20,
+        ).returncode, 0)
+        self.assertEqual(subprocess.run(
+            [self.bash, wrapper_script, "stage", "stage.log", "--", self.bash, stage_script],
+            env=env_b, text=True, capture_output=True, timeout=20,
+        ).returncode, 0)
+
+        tar_a = resolved_nas / "2001-1" / "job-a" / "source.tar.gz"
+        tar_b = resolved_nas / "2002-1" / "job-b" / "source.tar.gz"
+        self.assertTrue(tar_a.is_file())
+        self.assertTrue(tar_b.is_file())
+
+        # job-a submit emits both public outputs and private master_runtime_dir / queue_reason.
+        submit_rec = resolved_root / "job-a-submit-stage.txt"
+        fake_submit = resolved_root / "fake-submit.sh"
+        fake_submit.write_text(
+            "#!/usr/bin/env bash\n"
+            f"printf '%s\\n' \"$SOURCE_STAGE_DIR\" > {shlex.quote(str(submit_rec))}\n"
+            "{\n"
+            "  echo 'job_status=scheduled'\n"
+            "  echo 'start_time=100'\n"
+            "  echo 'deadline=200'\n"
+            "  echo 'master_runtime_dir=/wl_nas/devops/runtime/master/job-a-1'\n"
+            "  echo 'queue_reason=node-internal-01 Insufficient PPU'\n"
+            "} >> \"$GITHUB_OUTPUT\"\n"
+        )
+        fake_submit.chmod(0o755)
+        sub_res = subprocess.run(
+            [self.bash, wrapper_script, "submit", "submit.log", "--", str(fake_submit)],
+            env=env_a, text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(sub_res.returncode, 0, sub_res.stdout + sub_res.stderr)
+        self.assertEqual(submit_rec.read_text().strip(), str(tar_a))
+        public_a = out_a.read_text()
+        self.assertIn("job_status=scheduled", public_a)
+        self.assertNotIn("master_runtime_dir", public_a)
+        self.assertNotIn("queue_reason", public_a)
+        self.assertNotIn("node-internal-01", public_a)
+
+        # job-a monitor updates queue_reason privately; job-a cleanup gets own archive + master_runtime_dir.
+        fake_mon = resolved_root / "fake-mon.sh"
+        fake_mon.write_text(
+            "#!/usr/bin/env bash\n"
+            "test \"$MASTER_RUNTIME_DIR\" = '/wl_nas/devops/runtime/master/job-a-1'\n"
+            "echo 'job_status=succeeded' >> \"$GITHUB_OUTPUT\"\n"
+            "echo 'queue_reason=node-internal-02 memory pressure' >> \"$GITHUB_OUTPUT\"\n"
+        )
+        fake_mon.chmod(0o755)
+        self.assertEqual(subprocess.run(
+            [self.bash, wrapper_script, "monitor", "monitor.log", "--", str(fake_mon)],
+            env=env_a, text=True, capture_output=True, timeout=15,
+        ).returncode, 0)
+        self.assertNotIn("queue_reason", out_a.read_text())
+        self.assertNotIn("node-internal-02", out_a.read_text())
+
+        cleanup_rec = resolved_root / "job-a-cleanup-env.txt"
+        fake_clean = resolved_root / "fake-clean.sh"
+        fake_clean.write_text(
+            "#!/usr/bin/env bash\n"
+            f"printf '%s|%s\\n' \"$SOURCE_STAGE_DIR\" \"${{MASTER_RUNTIME_DIR:-}}\" > {shlex.quote(str(cleanup_rec))}\n"
+            "rm -f -- \"$SOURCE_STAGE_DIR\"\n"
+        )
+        fake_clean.chmod(0o755)
+        self.assertEqual(subprocess.run(
+            [self.bash, wrapper_script, "cleanup", "cleanup.log", "--", str(fake_clean)],
+            env=env_a, text=True, capture_output=True, timeout=15,
+        ).returncode, 0)
+        self.assertEqual(cleanup_rec.read_text().strip(), f"{tar_a}|/wl_nas/devops/runtime/master/job-a-1")
+        self.assertFalse(tar_a.exists())
+        self.assertTrue(tar_b.is_file(), "job-a cleanup must never delete job-b archive")
+        self.assertEqual(json.loads((log_dir / "job-a" / "pod-status.json").read_text())["metadata"]["name"], "job-a-worker-0")
+
+        # summary receives private QUEUE_REASON in summary.log only.
+        fake_sum = resolved_root / "fake-sum.sh"
+        fake_sum.write_text("#!/usr/bin/env bash\nprintf 'summary_reason=%s\\n' \"${QUEUE_REASON:-}\"\n")
+        fake_sum.chmod(0o755)
+        sum_res = subprocess.run(
+            [self.bash, wrapper_script, "summary", "summary.log", "--", str(fake_sum)],
+            env=env_a, text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(sum_res.returncode, 0)
+        self.assertNotIn("node-internal-02", sum_res.stdout + sum_res.stderr)
+        self.assertIn("summary_reason=node-internal-02 memory pressure", (log_dir / "job-a" / "summary.log").read_text())
+
+    def test_with_log_dir_cleanup_recovery_and_unreadable_state(self):
+        resolved_root = self.root.resolve()
+        resolved_nas = resolved_root / "nas-recovery"
+        resolved_nas.mkdir()
+        log_dir = resolved_root / "recovery-logs"
+        runner_temp = resolved_root / "runner-temp-rec"
+        runner_temp.mkdir()
+        wrapper_script = str(ACTION / "scripts" / "with-log-dir.sh")
+        stage_script = str(ACTION / "scripts" / "stage-source.sh")
+        (self.workspace / "tracked.txt").write_text("recovery-fixture\n")
+
+        self.fake("timeout")
+        (self.bin / "kubectl").write_text("#!/usr/bin/env bash\nexit 0\n")
+        (self.bin / "kubectl").chmod(0o755)
+
+        rec_env = {
+            **self.env,
+            "INPUT_LOG_DIR": str(log_dir),
+            "INPUT_NAMESPACE": "ppu-sched",
+            "JOB_NAME": "job-rec",
+            "GITHUB_RUN_ID": "3001",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_WORKSPACE": str(self.workspace.resolve()),
+            "RUNNER_TEMP": str(runner_temp),
+            "CLUSTER_RUN_NAS_DEVOPS_DIR": str(resolved_nas),
+            "CLUSTER_RUN_STAGE_TMP_PREFIX": str(resolved_root / "source-"),
+        }
+        self.assertEqual(subprocess.run(
+            [self.bash, wrapper_script, "stage", "stage.log", "--", self.bash, stage_script],
+            env=rec_env, text=True, capture_output=True, timeout=20,
+        ).returncode, 0)
+
+        tar_rec = resolved_nas / "3001-1" / "job-rec" / "source.tar.gz"
+        tar_other = resolved_nas / "3001-1" / "job-other" / "source.tar.gz"
+        tar_other.parent.mkdir(parents=True)
+        tar_other.write_bytes(b"other-archive")
+        self.assertTrue(tar_rec.is_file())
+
+        # Corrupt permissions (0000) on BOTH primary & backup state files:
+        # submit fails closed without exposing state filename; cleanup still starts and deletes tar_rec.
+        uid = os.getuid()
+        primary_state = log_dir / "job-rec" / ".state" / "source_stage_dir"
+        backup_state = runner_temp / f".cluster-run-state-{uid}" / "3001-1-job-rec" / "source_stage_dir"
+        primary_state.chmod(0o000)
+        backup_state.chmod(0o000)
+        if os.geteuid() != 0:
+            bad_sub = subprocess.run(
+                [self.bash, wrapper_script, "submit", "submit.log", "--", self.bash, "-c", "exit 0"],
+                env=rec_env, text=True, capture_output=True, timeout=15,
+            )
+            self.assertNotEqual(bad_sub.returncode, 0)
+            self.assertIn("Unable to read private cluster-run state", bad_sub.stderr)
+            self.assertNotIn("source_stage_dir", bad_sub.stderr)
+            self.assertNotIn(str(log_dir), bad_sub.stderr)
+
+        # Make log_dir and backup state completely unavailable, then run real cleanup.sh logic
+        # (with dashboard path redirected) via with-log-dir cleanup: pod delete runs and tar_rec is deleted.
+        shutil.rmtree(log_dir)
+        shutil.rmtree(runner_temp / f".cluster-run-state-{uid}")
+        bad_log_file = resolved_root / "blocked-log-dir"
+        bad_log_file.write_text("blocked\n")
+        patched_cleanup = resolved_root / "patched-cleanup.sh"
+        cleanup_src = (ACTION / "scripts" / "cleanup.sh").read_text()
+        cleanup_src = cleanup_src.replace("/wl_nas/devops/ppu-dashboard", str(resolved_root / "dash"))
+        patched_cleanup.write_text(cleanup_src)
+        patched_cleanup.chmod(0o755)
+        rec_cleanup = subprocess.run(
+            [self.bash, wrapper_script, "cleanup", "cleanup.log", "--", self.bash, str(patched_cleanup)],
+            env={
+                **rec_env,
+                "INPUT_LOG_DIR": str(bad_log_file),
+                "INPUT_NNODES": "0",
+                "INPUT_JOB_STATUS": "failed",
+                "INPUT_WORKFLOW_STATUS": "failure",
+                "SOURCE_STAGE_DIR": str(resolved_root / "unrelated-stale.tar.gz"),
+            },
+            text=True, capture_output=True, timeout=20,
+        )
+        self.assertEqual(rec_cleanup.returncode, 0, rec_cleanup.stdout + rec_cleanup.stderr)
+        self.assertIn("::warning::", rec_cleanup.stdout)
+        self.assertNotIn(str(resolved_nas), rec_cleanup.stdout + rec_cleanup.stderr)
+        self.assertFalse(tar_rec.exists(), "Deterministic recovery must remove this job's NAS archive")
+        self.assertTrue(tar_other.is_file(), "Other job's NAS archive must stay untouched")
+
+        # When job_log_dir is read-only so .pod-status.tmp cannot be opened, stderr stays out of console.
+        ro_log_dir = resolved_root / "ro-snap-logs"
+        ro_job_dir = ro_log_dir / "job-ro"
+        ro_job_dir.mkdir(parents=True, mode=0o700)
+        (ro_job_dir / "cleanup.log").write_text("")
+        (ro_job_dir / "cleanup.log").chmod(0o600)
+        ro_job_dir.chmod(0o500)
+        try:
+            ro_res = subprocess.run(
+                [self.bash, wrapper_script, "cleanup", "cleanup.log", "--", self.bash, "-c", "exit 0"],
+                env={**rec_env, "INPUT_LOG_DIR": str(ro_log_dir), "JOB_NAME": "job-ro"},
+                text=True, capture_output=True, timeout=15,
+            )
+            self.assertEqual(ro_res.returncode, 0, ro_res.stdout + ro_res.stderr)
+            self.assertEqual(ro_res.stderr, "")
+            self.assertNotIn(".pod-status.tmp", ro_res.stdout + ro_res.stderr)
+        finally:
+            ro_job_dir.chmod(0o700)
 
 
 if __name__ == "__main__":
