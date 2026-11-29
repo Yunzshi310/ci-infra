@@ -249,6 +249,7 @@ class LifecycleTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.scripts = self.root / "scripts"
         shutil.copytree(SCRIPTS, self.scripts)
+        shutil.copyfile(SCRIPTS.parent / "action.yml", self.root / "action.yml")
         self.runtime = self.root / "runtime"
         self.shm = self.root / "dev-shm"
         self.shm.mkdir(mode=0o700)
@@ -280,7 +281,8 @@ class LifecycleTests(unittest.TestCase):
             INPUT_NAMESPACE="fixture", INPUT_NNODES="0", INPUT_NPROC_PER_NODE="8",
             INPUT_TIMEOUT_MINUTES="1", JOB_START_TIME=str(EPOCH),
             JOB_DEADLINE=str(EPOCH + 60), GITHUB_REPOSITORY="fixture/repository",
-            GITHUB_JOB_NAME="lifecycle-test")
+            GITHUB_JOB_NAME="lifecycle-test",
+            GITHUB_ACTION_PATH=str(self.root))
         self.processes = []
         self.addCleanup(self.stop_processes)
 
@@ -500,6 +502,8 @@ class LifecycleTests(unittest.TestCase):
         script = self.isolate_script((SCRIPTS / "cleanup.sh").read_text()).replace(
             'TASK_DIR="' + str(self.root / "tasks") + '"',
             "TASK_DIR=" + shlex.quote(str(self.root)))
+        script_path = self.scripts / "cleanup.sh"
+        script_path.write_text(script)
         task = self.root / (self.env["JOB_NAME"] + ".json")
         output = self.root / "cleanup-record.outputs"
         for status, recorded, expected in (
@@ -512,7 +516,7 @@ class LifecycleTests(unittest.TestCase):
                 task.write_text(json.dumps({"status": recorded}))
                 output.write_text("")
                 process = subprocess.Popen(
-                    ["/bin/bash", "-c", script],
+                    ["/bin/bash", str(script_path)],
                     env={**self.env, "INPUT_JOB_STATUS": status,
                          "INPUT_WORKFLOW_STATUS": "failure", "GITHUB_OUTPUT": str(output)},
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -1048,6 +1052,96 @@ class LifecycleTests(unittest.TestCase):
                     self.assertEqual(values["NPROC_PER_NODE"], "8")
                     for kind in ("limits", "requests"):
                         self.assertEqual(container["resources"][kind]["alibabacloud.com/ppu"], "8")
+
+    def test_direct_script_invocation_without_action_context_is_rejected(self):
+        for script in ("submit.sh", "monitor.sh", "cleanup.sh"):
+            with self.subTest(script=script):
+                rc, _, text = self.run_script(script, GITHUB_ACTION_PATH="")
+                self.assertNotEqual(rc, 0)
+                self.assertIn("direct script invocation is not supported", text)
+
+    def test_submit_requires_github_job_name_from_action_context(self):
+        rc, _, text = self.run_script("submit.sh", GITHUB_JOB_NAME="")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("GITHUB_JOB_NAME", text)
+
+    def test_task_record_is_valid_json_with_special_characters(self):
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script("submit.sh", GITHUB_JOB_NAME='job "quoted" \\ name')
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(outputs["job_status"], "scheduled")
+        record = json.loads((self.root / "tasks" / (self.env["JOB_NAME"] + ".json")).read_text())
+        self.assertEqual(record["github_job"], 'job "quoted" \\ name')
+        self.assertEqual(record["status"], "pending")
+
+    def test_unrelated_composite_action_context_is_rejected(self):
+        other = self.root / "other-action"
+        other.mkdir()
+        (other / "action.yml").write_text("name: unrelated\nruns:\n  using: composite\n  steps: []\n")
+        for script in ("submit.sh", "monitor.sh", "cleanup.sh"):
+            with self.subTest(script=script):
+                rc, _, text = self.run_script(script, GITHUB_ACTION_PATH=str(other))
+                self.assertNotEqual(rc, 0)
+                self.assertIn("direct script invocation is not supported", text)
+
+    def _record_path(self):
+        return self.root / "tasks" / (self.env["JOB_NAME"] + ".json")
+
+    def _assert_no_temp_record(self):
+        leftovers = list((self.root / "tasks").glob(self.env["JOB_NAME"] + ".json.tmp.*"))
+        self.assertEqual(leftovers, [])
+
+    def _fail_bin(self, name, body):
+        directory = self.root / ("failbin-" + name)
+        directory.mkdir(exist_ok=True)
+        executable = directory / name
+        executable.write_text(body)
+        executable.chmod(0o755)
+        return str(directory) + os.pathsep + self.env["PATH"]
+
+    _FAKE_MV = '#!/bin/sh\nif [ "$1" = "-f" ]; then exit 1; fi\nexec /bin/mv "$@"\n'
+
+    def _fake_jq_partial(self):
+        jq = shlex.quote(shutil.which("jq"))
+        return ('#!/bin/sh\ncase "$*" in *github_job*) printf \'{"run_id": "1",\'; exit 1;; esac\n'
+                'exec ' + jq + ' "$@"\n')
+
+    def test_record_write_mv_failure_preserves_existing_record(self):
+        self.configure([pod(0, scheduled=EPOCH)])
+        self._record_path().parent.mkdir(exist_ok=True)
+        self._record_path().write_text(json.dumps({"status": "pending", "marker": "keep"}))
+        rc, outputs, text = self.run_script("submit.sh", PATH=self._fail_bin("mv", self._FAKE_MV))
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(outputs["job_status"], "scheduled")
+        self.assertEqual(json.loads(self._record_path().read_text()), {"status": "pending", "marker": "keep"})
+        self._assert_no_temp_record()
+        self.assertIn("Failed to write task record", text)
+
+    def test_record_write_mv_failure_without_existing_record(self):
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, _, text = self.run_script("submit.sh", PATH=self._fail_bin("mv", self._FAKE_MV))
+        self.assertEqual(rc, 0, text)
+        self.assertFalse(self._record_path().exists())
+        self._assert_no_temp_record()
+        self.assertIn("Failed to write task record", text)
+
+    def test_record_write_jq_partial_failure_preserves_existing_record(self):
+        self.configure([pod(0, scheduled=EPOCH)])
+        self._record_path().parent.mkdir(exist_ok=True)
+        self._record_path().write_text(json.dumps({"status": "pending", "marker": "keep"}))
+        rc, _, text = self.run_script("submit.sh", PATH=self._fail_bin("jq", self._fake_jq_partial()))
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(json.loads(self._record_path().read_text()), {"status": "pending", "marker": "keep"})
+        self._assert_no_temp_record()
+        self.assertIn("Failed to write task record", text)
+
+    def test_record_write_jq_partial_failure_without_existing_record(self):
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, _, text = self.run_script("submit.sh", PATH=self._fail_bin("jq", self._fake_jq_partial()))
+        self.assertEqual(rc, 0, text)
+        self.assertFalse(self._record_path().exists())
+        self._assert_no_temp_record()
+        self.assertIn("Failed to write task record", text)
 
     def test_each_node_setup_exports_environment_before_multiline_command(self):
         for index in range(2):

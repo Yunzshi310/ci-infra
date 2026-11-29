@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
+# cluster-run scripts are internal to the composite action. Bind the running script
+# to the owning action directory so a wrapper composite action cannot bypass the
+# action.yml environment contract by invoking these scripts directly.
+_guard_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_guard_action_dir="$(cd "${GITHUB_ACTION_PATH:-/nonexistent}" 2>/dev/null && pwd || true)"
+if [ -z "${GITHUB_ACTION_PATH:-}" ] || [ ! -f "${GITHUB_ACTION_PATH}/action.yml" ] || [ "$_guard_script_dir" != "${_guard_action_dir}/scripts" ]; then
+  echo "::error::cluster-run must be invoked via 'uses: t-head/ci-infra/cluster-run@<ref>'; direct script invocation is not supported" >&2
+  exit 1
+fi
+
 log_info()  { echo "[cleanup] $*"; }
 log_warn()  { echo "[cleanup] [warn] $*"; }
 log_error() { echo "::error::[cleanup] $*"; }
