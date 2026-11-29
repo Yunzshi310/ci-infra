@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
+# cluster-run scripts are internal to the composite action. Invoking them directly
+# bypasses the action.yml environment contract and corrupts dashboard task records.
+if [ -z "${GITHUB_ACTION_PATH:-}" ] || [ ! -f "${GITHUB_ACTION_PATH}/action.yml" ]; then
+  echo "::error::cluster-run must be invoked via 'uses: t-head/ci-infra/cluster-run@<ref>'; direct script invocation is not supported" >&2
+  exit 1
+fi
+
 log_info()  { echo "[cleanup] $*"; }
 log_warn()  { echo "[cleanup] [warn] $*"; }
 log_error() { echo "::error::[cleanup] $*"; }

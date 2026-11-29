@@ -280,7 +280,8 @@ class LifecycleTests(unittest.TestCase):
             INPUT_NAMESPACE="fixture", INPUT_NNODES="0", INPUT_NPROC_PER_NODE="8",
             INPUT_TIMEOUT_MINUTES="1", JOB_START_TIME=str(EPOCH),
             JOB_DEADLINE=str(EPOCH + 60), GITHUB_REPOSITORY="fixture/repository",
-            GITHUB_JOB_NAME="lifecycle-test")
+            GITHUB_JOB_NAME="lifecycle-test",
+            GITHUB_ACTION_PATH=str(SCRIPTS.parent))
         self.processes = []
         self.addCleanup(self.stop_processes)
 
@@ -1048,6 +1049,27 @@ class LifecycleTests(unittest.TestCase):
                     self.assertEqual(values["NPROC_PER_NODE"], "8")
                     for kind in ("limits", "requests"):
                         self.assertEqual(container["resources"][kind]["alibabacloud.com/ppu"], "8")
+
+    def test_direct_script_invocation_without_action_context_is_rejected(self):
+        for script in ("submit.sh", "monitor.sh", "cleanup.sh"):
+            with self.subTest(script=script):
+                rc, _, text = self.run_script(script, GITHUB_ACTION_PATH="")
+                self.assertNotEqual(rc, 0)
+                self.assertIn("direct script invocation is not supported", text)
+
+    def test_submit_requires_github_job_name_from_action_context(self):
+        rc, _, text = self.run_script("submit.sh", GITHUB_JOB_NAME="")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("GITHUB_JOB_NAME", text)
+
+    def test_task_record_is_valid_json_with_special_characters(self):
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script("submit.sh", GITHUB_JOB_NAME='job "quoted" \\ name')
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(outputs["job_status"], "scheduled")
+        record = json.loads((self.root / "tasks" / (self.env["JOB_NAME"] + ".json")).read_text())
+        self.assertEqual(record["github_job"], 'job "quoted" \\ name')
+        self.assertEqual(record["status"], "pending")
 
     def test_each_node_setup_exports_environment_before_multiline_command(self):
         for index in range(2):

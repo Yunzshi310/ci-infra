@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# cluster-run scripts are internal to the composite action. Invoking them directly
+# bypasses the action.yml environment contract and corrupts dashboard task records.
+if [ -z "${GITHUB_ACTION_PATH:-}" ] || [ ! -f "${GITHUB_ACTION_PATH}/action.yml" ]; then
+  echo "::error::cluster-run must be invoked via 'uses: t-head/ci-infra/cluster-run@<ref>'; direct script invocation is not supported" >&2
+  exit 1
+fi
+
 POLL_INTERVAL=30
 MANIFEST_DIR="/tmp/training-manifests"
 
@@ -163,6 +170,10 @@ RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-1}"
 JOB_NAME="${JOB_NAME:-}"
 if [ -z "$JOB_NAME" ]; then
   log_error "JOB_NAME is empty (expected from the Resolve job name step)"
+  exit 1
+fi
+if [ -z "${GITHUB_REPOSITORY:-}" ] || [ -z "${GITHUB_JOB_NAME:-}" ]; then
+  log_error "GITHUB_REPOSITORY and GITHUB_JOB_NAME are required (injected by action.yml)"
   exit 1
 fi
 set_output "job_name" "$JOB_NAME"
@@ -663,28 +674,35 @@ fi
 SCRIPT_INDENTED=$(printf '%s\n' "$COMMAND" | sed 's/^/          /')
 
 write_task_record() {
-  {
-    TASK_DIR="/wl_nas/devops/ppu-dashboard/tasks"
-    mkdir -p "$TASK_DIR" 2>/dev/null || true
-    TASK_FILE="${TASK_DIR}/${JOB_NAME}.json"
-    cat > "$TASK_FILE" <<TASK_EOF
-{
-  "run_id": "${RUN_ID}",
-  "run_attempt": "${RUN_ATTEMPT}",
-  "repo": "${GITHUB_REPOSITORY}",
-  "job_name": "${JOB_NAME}",
-  "github_job": "${GITHUB_JOB_NAME}",
-  "pod_name": "${JOB_NAME}-worker-0",
-  "namespace": "${NAMESPACE}",
-  "ppu_per_node": ${NPROC},
-  "nnodes": ${NNODES},
-  "ppu_total": $(( NNODES * NPROC )),
-  "start_time": "$(date +%Y-%m-%dT%H:%M:%S%z)",
-  "status": "pending"
-}
-TASK_EOF
+  TASK_DIR="/wl_nas/devops/ppu-dashboard/tasks"
+  mkdir -p "$TASK_DIR" 2>/dev/null || true
+  TASK_FILE="${TASK_DIR}/${JOB_NAME}.json"
+  # Build the record with jq and publish atomically: a heredoc under `set -u` would
+  # truncate the file to zero bytes if any field were unset, leaving an invalid JSON
+  # that the dashboard silently skips.
+  local tmp="${TASK_FILE}.tmp.$$"
+  if jq -n \
+    --arg run_id "$RUN_ID" \
+    --arg run_attempt "$RUN_ATTEMPT" \
+    --arg repo "$GITHUB_REPOSITORY" \
+    --arg job_name "$JOB_NAME" \
+    --arg github_job "$GITHUB_JOB_NAME" \
+    --arg pod_name "${JOB_NAME}-worker-0" \
+    --arg namespace "$NAMESPACE" \
+    --argjson ppu_per_node "$NPROC" \
+    --argjson nnodes "$NNODES" \
+    --argjson ppu_total "$(( NNODES * NPROC ))" \
+    --arg start_time "$(date +%Y-%m-%dT%H:%M:%S%z)" \
+    '{run_id: $run_id, run_attempt: $run_attempt, repo: $repo, job_name: $job_name,
+      github_job: $github_job, pod_name: $pod_name, namespace: $namespace,
+      ppu_per_node: $ppu_per_node, nnodes: $nnodes, ppu_total: $ppu_total,
+      start_time: $start_time, status: "pending"}' > "$tmp" \
+    && mv -f "$tmp" "$TASK_FILE"; then
     log_info "Task record written: ${TASK_FILE}"
-  } 2>/dev/null || true
+  else
+    rm -f "$tmp" 2>/dev/null || true
+    log_error "Failed to write task record: ${TASK_FILE}"
+  fi
 }
 
 SELECTED_RACKS="[]"
