@@ -409,26 +409,32 @@ case "$phase" in
          [[ "${INPUT_NNODES:-0}" =~ ^[0-9]+$ ]] && [ "${INPUT_NNODES:-0}" -gt 1 ] && \
          [ -n "$_safe_job_name" ] && _is_safe_token "${GITHUB_RUN_ID:-}" && _is_safe_token "${GITHUB_RUN_ATTEMPT:-}"; then
         _master_root="${CLUSTER_RUN_MASTER_RUNTIME_ROOT:-/wl_nas/devops/runtime/master}"
-        _master_prefix="${_master_root%/}/${_safe_job_name}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-"
-        _was_nullglob=false
-        shopt -q nullglob && _was_nullglob=true
-        shopt -s nullglob
-        _match_count=0
-        _matched_dir=""
-        for _cand in "${_master_prefix}"????????????????; do
-          [ -e "$_cand" ] || continue
-          _match_count=$((_match_count + 1))
-          if [ "$_match_count" -eq 1 ] && [ -d "$_cand" ] && [ ! -L "$_cand" ]; then
-            _matched_dir="$_cand"
-          else
-            _matched_dir=""
+        if [ -d "$_master_root" ] && [ ! -L "$_master_root" ] && [ -r "$_master_root" ] && [ -x "$_master_root" ]; then
+          _master_prefix="${_master_root%/}/${_safe_job_name}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-"
+          _was_nullglob=false
+          shopt -q nullglob && _was_nullglob=true
+          shopt -s nullglob
+          _match_count=0
+          _matched_dir=""
+          for _cand in "${_master_prefix}"????????????????; do
+            [ -e "$_cand" ] || continue
+            _match_count=$((_match_count + 1))
+            if [ "$_match_count" -eq 1 ] && [ -d "$_cand" ] && [ ! -L "$_cand" ]; then
+              _matched_dir="$_cand"
+            else
+              _matched_dir=""
+            fi
+          done
+          [ "$_was_nullglob" = true ] || shopt -u nullglob
+          if [ "$_match_count" -eq 1 ] && [ -n "$_matched_dir" ]; then
+            MASTER_RUNTIME_DIR="$_matched_dir"
+          elif [ "$_match_count" -gt 1 ]; then
+            _cleanup_master_unverified=true
           fi
-        done
-        [ "$_was_nullglob" = true ] || shopt -u nullglob
-        if [ "$_match_count" -eq 1 ] && [ -n "$_matched_dir" ]; then
-          MASTER_RUNTIME_DIR="$_matched_dir"
-        elif [ "$_match_count" -gt 1 ]; then
-          _cleanup_master_unverified=true
+        else
+          if [ -n "$log_state_dir" ] || [ -n "$runner_state_dir" ] || [ "$_log_state_unavailable" = true ] || [ -n "${INPUT_JOB_STATUS:-}" ]; then
+            _cleanup_master_unverified=true
+          fi
         fi
       fi
       export MASTER_RUNTIME_DIR
@@ -491,22 +497,22 @@ _flush_private_outputs() {
   [ -n "$_priv_output_file" ] || return 0
   local _flush_rc=0
   local _extracted_file=""
+  local _public_file=""
   if [ -L "$_priv_output_file" ] || [ ! -f "$_priv_output_file" ] || ! command -v python3 >/dev/null 2>&1; then
     _flush_rc=1
   else
     _extracted_file="$(mktemp "${_tmp_state_base}/.cluster-run-ext.XXXXXX" 2>/dev/null || true)"
-    if [ -z "$_extracted_file" ]; then
+    _public_file="$(mktemp "${_tmp_state_base}/.cluster-run-pub.XXXXXX" 2>/dev/null || true)"
+    if [ -z "$_extracted_file" ] || [ -z "$_public_file" ]; then
       _flush_rc=1
     else
-      chmod 0600 "$_extracted_file" 2>/dev/null || true
-      if ! python3 -B - "$_priv_output_file" "$_outer_github_output" "$_extracted_file" 2>/dev/null <<'PY'
+      chmod 0600 "$_extracted_file" "$_public_file" 2>/dev/null || true
+      if ! python3 -B - "$_priv_output_file" "$_extracted_file" "$_public_file" 2>/dev/null <<'PY'
 import json
 import sys
 from pathlib import Path
 
-priv_path = Path(sys.argv[1])
-raw_outer = sys.argv[2]
-extracted_path = Path(sys.argv[3])
+priv_path, extracted_path, public_path = map(Path, sys.argv[1:4])
 private_keys = {"master_runtime_dir", "queue_reason"}
 lines = priv_path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
 public_chunks = []
@@ -543,10 +549,8 @@ while i < n:
         public_chunks.append(line)
         i += 1
 
-if raw_outer:
-    with Path(raw_outer).open("a", encoding="utf-8") as fh:
-        fh.writelines(public_chunks)
 extracted_path.write_text(json.dumps(captured), encoding="utf-8")
+public_path.write_text("".join(public_chunks), encoding="utf-8")
 PY
       then
         _flush_rc=1
@@ -568,10 +572,15 @@ PY
             fi
           fi
         done
+        if [ -n "$_outer_github_output" ] && [ -s "$_public_file" ]; then
+          if ! python3 -B -c 'from pathlib import Path; import sys; src, dst = Path(sys.argv[1]), Path(sys.argv[2]); dst.open("a", encoding="utf-8").write(src.read_text(encoding="utf-8"))' "$_public_file" "$_outer_github_output" 2>/dev/null; then
+            _flush_rc=1
+          fi
+        fi
       fi
     fi
   fi
-  rm -f -- "$_extracted_file" "$_priv_output_file" 2>/dev/null || true
+  rm -f -- "$_extracted_file" "$_public_file" "$_priv_output_file" 2>/dev/null || true
   if [ "$_flush_rc" -ne 0 ]; then
     printf '::error::[cluster-run] phase=%s unable to persist step outputs or private state\n' "$phase" >&3
     return 1

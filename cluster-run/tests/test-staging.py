@@ -1721,6 +1721,98 @@ class StagingTests(unittest.TestCase):
                     self.assertNotIn("unbound variable", out)
                     self.assertNotIn("No such file or directory", out)
 
+    def test_with_log_dir_r2_dual_fault_output_and_unenumerable_master_root(self):
+        resolved_root = self.root.resolve()
+        wrapper_script = str(ACTION / "scripts" / "with-log-dir.sh")
+        uid = os.getuid()
+
+        # 1. submit fails outer GITHUB_OUTPUT append -> submit fails closed, YET private master_runtime_dir
+        #    is already persisted so subsequent cleanup receives exact MASTER_RUNTIME_DIR.
+        if os.geteuid() != 0:
+            log_dir = resolved_root / "df-logs"
+            runner_temp = resolved_root / "df-runner-temp"
+            runner_temp.mkdir()
+            locked_out_dir = resolved_root / "df-locked-out"
+            locked_out_dir.mkdir(mode=0o500)
+            rt_val = "/wl_nas/devops/runtime/master/job-df-5001-1-0123456789abcdef"
+            clean_rec = resolved_root / "df-clean-master.txt"
+            spy_clean = resolved_root / "df-spy-clean.sh"
+            spy_clean.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"${{MASTER_RUNTIME_DIR:-}}\" > {shlex.quote(str(clean_rec))}\n")
+            spy_clean.chmod(0o755)
+            df_env = {
+                **self.env,
+                "INPUT_LOG_DIR": str(log_dir),
+                "JOB_NAME": "job-df",
+                "GITHUB_RUN_ID": "5001",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_WORKSPACE": str(self.workspace.resolve()),
+                "RUNNER_TEMP": str(runner_temp),
+                "GITHUB_OUTPUT": str(locked_out_dir / "out.txt"),
+            }
+            try:
+                sub_res = subprocess.run(
+                    [self.bash, wrapper_script, "submit", "submit.log", "--", self.bash, "-c",
+                     f"echo 'job_status=scheduled' >> \"$GITHUB_OUTPUT\"; echo 'master_runtime_dir={rt_val}' >> \"$GITHUB_OUTPUT\""],
+                    env=df_env, text=True, capture_output=True, timeout=15,
+                )
+                self.assertNotEqual(sub_res.returncode, 0)
+                self.assertIn("unable to persist step outputs or private state", sub_res.stdout + sub_res.stderr)
+                self.assertEqual((log_dir / "job-df" / ".state" / "master_runtime_dir").read_text(), rt_val)
+                self.assertEqual((runner_temp / f".cluster-run-state-{uid}" / "5001-1-job-df" / "master_runtime_dir").read_text(), rt_val)
+
+                clean_res = subprocess.run(
+                    [self.bash, wrapper_script, "cleanup", "cleanup.log", "--", str(spy_clean)],
+                    env={**df_env, "INPUT_LAUNCH_MODE": "master", "INPUT_NNODES": "2"},
+                    text=True, capture_output=True, timeout=15,
+                )
+                self.assertEqual(clean_res.returncode, 0, clean_res.stdout + clean_res.stderr)
+                self.assertEqual(clean_rec.read_text().strip(), rt_val)
+            finally:
+                locked_out_dir.chmod(0o700)
+
+        # 2. runner_state_dir exists without master_runtime_dir AND master runtime root is unenumerable ->
+        #    cleanup still executes child script AND exits non-zero.
+        log_dir_2 = resolved_root / "df2-logs"
+        log_dir_2.mkdir()
+        runner_temp_2 = resolved_root / "df2-runner-temp"
+        runner_state_dir_2 = runner_temp_2 / f".cluster-run-state-{uid}" / "5001-1-job-df2"
+        runner_state_dir_2.mkdir(parents=True, mode=0o700)
+        unreadable_root = resolved_root / "df2-unreadable-master-root"
+        unreadable_root.mkdir(mode=0o000)
+        missing_root = resolved_root / "df2-missing-master-root"
+        try:
+            roots = [missing_root] if os.geteuid() == 0 else [missing_root, unreadable_root]
+            for label_i, bad_root in enumerate(roots):
+                with self.subTest(bad_root=str(bad_root)):
+                    ran_marker = resolved_root / f"df2-ran-{label_i}"
+                    spy_2 = resolved_root / f"df2-spy-{label_i}.sh"
+                    spy_2.write_text(f"#!/usr/bin/env bash\ntouch {shlex.quote(str(ran_marker))}\nexit 0\n")
+                    spy_2.chmod(0o755)
+                    res2 = subprocess.run(
+                        [self.bash, wrapper_script, "cleanup", "cleanup.log", "--", str(spy_2)],
+                        env={
+                            **self.env,
+                            "INPUT_LOG_DIR": str(log_dir_2),
+                            "JOB_NAME": "job-df2",
+                            "GITHUB_RUN_ID": "5001",
+                            "GITHUB_RUN_ATTEMPT": "1",
+                            "GITHUB_WORKSPACE": str(self.workspace.resolve()),
+                            "RUNNER_TEMP": str(runner_temp_2),
+                            "CLUSTER_RUN_MASTER_RUNTIME_ROOT": str(bad_root),
+                            "INPUT_LAUNCH_MODE": "master",
+                            "INPUT_NNODES": "2",
+                        },
+                        text=True, capture_output=True, timeout=15,
+                    )
+                    self.assertTrue(ran_marker.is_file())
+                    self.assertNotEqual(res2.returncode, 0)
+                    out2 = res2.stdout + res2.stderr
+                    self.assertIn("unable to verify master runtime directory cleanup", out2)
+                    self.assertNotIn(str(bad_root), out2)
+                    self.assertNotIn(str(log_dir_2), out2)
+        finally:
+            unreadable_root.chmod(0o700)
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--fake":
