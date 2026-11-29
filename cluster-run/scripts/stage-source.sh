@@ -45,14 +45,17 @@ echo "Top-level workspace contents:"
 ls -la "$GITHUB_WORKSPACE/" | head -30 || true
 echo "Workspace .github directory:"
 ls -la "$GITHUB_WORKSPACE/.github/" 2>/dev/null | head -10 || echo "(.github directory does not exist)"
-_local_tarball="${_tmp_prefix}${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.tar.gz"
+_local_tmp_dir="$(mktemp -d "${_tmp_prefix}${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.XXXXXX")"
+_local_tarball="${_local_tmp_dir}/source.tar.gz"
+trap 'rm -rf -- "${_local_tmp_dir:-}"' EXIT
 tar czf "$_local_tarball" \
   --exclude='*/.git/config' --exclude='*/.git/config.worktree' \
   --exclude='*/.git/modules/*/config' --exclude='*/.git/modules/*/config.worktree' \
   --exclude='*/.git/worktrees/*/config' --exclude='*/.git/worktrees/*/config.worktree' \
   -C "$GITHUB_WORKSPACE" .
 cp "$_local_tarball" "$STAGE_TARBALL"
-rm -f "$_local_tarball"
+rm -rf -- "$_local_tmp_dir"
+trap - EXIT
 echo "SOURCE_STAGE_DIR=$STAGE_TARBALL" >> "$GITHUB_ENV"
 echo "✓ Source archived and staged on NAS: $STAGE_TARBALL ($(du -h "$STAGE_TARBALL" | cut -f1))"
 echo "::endgroup::"

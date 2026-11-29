@@ -1468,6 +1468,259 @@ class StagingTests(unittest.TestCase):
         finally:
             ro_job_dir.chmod(0o700)
 
+    def test_stage_source_concurrent_same_run_id_uses_unique_local_tarballs(self):
+        resolved_root = self.root.resolve()
+        resolved_nas = resolved_root / "nas-same-run"
+        resolved_nas.mkdir()
+        log_dir = resolved_root / "same-run-logs"
+        runner_temp = resolved_root / "runner-temp-same-run"
+        runner_temp.mkdir()
+        wrapper_script = str(ACTION / "scripts" / "with-log-dir.sh")
+        stage_script = str(ACTION / "scripts" / "stage-source.sh")
+        ws_a = resolved_root / "ws-m1"
+        ws_b = resolved_root / "ws-m2"
+        ws_a.mkdir()
+        ws_b.mkdir()
+        (ws_a / "identity.txt").write_text("matrix-job-m1\n")
+        (ws_b / "identity.txt").write_text("matrix-job-m2\n")
+
+        def m_env(job_name, ws):
+            return {
+                **self.env,
+                "INPUT_LOG_DIR": str(log_dir),
+                "JOB_NAME": job_name,
+                "GITHUB_RUN_ID": "2001",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_WORKSPACE": str(ws),
+                "GITHUB_ENV": str(resolved_root / f"outer-env-{job_name}"),
+                "RUNNER_TEMP": str(runner_temp),
+                "CLUSTER_RUN_NAS_DEVOPS_DIR": str(resolved_nas),
+                "CLUSTER_RUN_STAGE_TMP_PREFIX": str(resolved_root / "shared-tmp-"),
+            }
+
+        proc_a = subprocess.Popen(
+            [self.bash, wrapper_script, "stage", "stage.log", "--", self.bash, stage_script],
+            env=m_env("job-m1", ws_a), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        proc_b = subprocess.Popen(
+            [self.bash, wrapper_script, "stage", "stage.log", "--", self.bash, stage_script],
+            env=m_env("job-m2", ws_b), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        out_a, err_a = proc_a.communicate(timeout=30)
+        out_b, err_b = proc_b.communicate(timeout=30)
+        self.assertEqual(proc_a.returncode, 0, out_a + err_a)
+        self.assertEqual(proc_b.returncode, 0, out_b + err_b)
+        self.assertEqual(list(resolved_root.glob("shared-tmp-*")), [])
+
+        for job_name, expected in (("job-m1", "matrix-job-m1"), ("job-m2", "matrix-job-m2")):
+            tar_path = resolved_nas / "2001-1" / job_name / "source.tar.gz"
+            self.assertTrue(tar_path.is_file())
+            with tarfile.open(tar_path, "r:gz") as tf:
+                names = [m.name.lstrip("./") for m in tf.getmembers()]
+                self.assertIn("identity.txt", names)
+                content = tf.extractfile("./identity.txt" if "./identity.txt" in [m.name for m in tf.getmembers()] else "identity.txt").read().decode()
+                self.assertEqual(content.strip(), expected)
+
+    def test_with_log_dir_fail_closed_persistence_and_master_cleanup(self):
+        resolved_root = self.root.resolve()
+        log_dir = resolved_root / "fc-logs"
+        runner_temp = resolved_root / "fc-runner-temp"
+        runner_temp.mkdir()
+        wrapper_script = str(ACTION / "scripts" / "with-log-dir.sh")
+        uid = os.getuid()
+        base_env = {
+            **self.env,
+            "INPUT_LOG_DIR": str(log_dir),
+            "JOB_NAME": "job-fc",
+            "GITHUB_RUN_ID": "4001",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_WORKSPACE": str(self.workspace.resolve()),
+            "RUNNER_TEMP": str(runner_temp),
+        }
+
+        if os.geteuid() != 0:
+            # 1. stage must fail closed when child deletes state targets / makes both state dirs unwritable.
+            ro_stage_child = resolved_root / "child-lock-state.sh"
+            ro_state_log = log_dir / "job-fc" / ".state"
+            ro_state_run = runner_temp / f".cluster-run-state-{uid}" / "4001-1-job-fc"
+            ro_stage_child.write_text(
+                "#!/usr/bin/env bash\n"
+                "echo 'SOURCE_STAGE_DIR=/wl_nas/devops/4001-1/job-fc/source.tar.gz' >> \"$GITHUB_ENV\"\n"
+                f"chmod 0500 {shlex.quote(str(ro_state_log))} {shlex.quote(str(ro_state_run))}\n"
+            )
+            ro_stage_child.chmod(0o755)
+            try:
+                st_res = subprocess.run(
+                    [self.bash, wrapper_script, "stage", "stage.log", "--", str(ro_stage_child)],
+                    env=base_env, text=True, capture_output=True, timeout=15,
+                )
+                self.assertNotEqual(st_res.returncode, 0)
+                self.assertIn("unable to persist private source_stage_dir state", st_res.stdout + st_res.stderr)
+                self.assertNotIn(str(log_dir), st_res.stdout + st_res.stderr)
+            finally:
+                ro_state_log.chmod(0o700)
+                ro_state_run.chmod(0o700)
+
+            # 2. submit must fail closed if outer GITHUB_OUTPUT cannot be written (drops job_status).
+            locked_out_dir = resolved_root / "locked-out-dir"
+            locked_out_dir.mkdir(mode=0o500)
+            try:
+                sub_fail = subprocess.run(
+                    [self.bash, wrapper_script, "submit", "submit.log", "--", self.bash, "-c",
+                     "echo 'job_status=scheduled' >> \"$GITHUB_OUTPUT\""],
+                    env={**base_env, "GITHUB_OUTPUT": str(locked_out_dir / "out.txt")},
+                    text=True, capture_output=True, timeout=15,
+                )
+                self.assertNotEqual(sub_fail.returncode, 0)
+                self.assertIn("unable to persist step outputs or private state", sub_fail.stdout + sub_fail.stderr)
+                self.assertNotIn(str(locked_out_dir), sub_fail.stdout + sub_fail.stderr)
+            finally:
+                locked_out_dir.chmod(0o700)
+
+        # 3. master cleanup recovers deterministic master_runtime_dir when storage is lost, and fails closed if unverified.
+        self.fake("timeout")
+        (self.bin / "kubectl").write_text("#!/usr/bin/env bash\nexit 0\n")
+        (self.bin / "kubectl").chmod(0o755)
+        master_root = resolved_root / "master-rt"
+        own_rt = master_root / "job-fc-4001-1-0123456789abcdef"
+        other_rt = master_root / "job-other-4001-1-fedcba9876543210"
+        own_rt.mkdir(parents=True)
+        other_rt.mkdir(parents=True)
+        (own_rt / "token").write_text("secret\n")
+        (other_rt / "token").write_text("other\n")
+        patched_cleanup = resolved_root / "patched-master-cleanup.sh"
+        cleanup_src = (ACTION / "scripts" / "cleanup.sh").read_text()
+        cleanup_src = cleanup_src.replace("/wl_nas/devops/ppu-dashboard", str(resolved_root / "dash"))
+        cleanup_src = cleanup_src.replace("/wl_nas/devops/runtime/master", str(master_root))
+        patched_cleanup.write_text(cleanup_src)
+        patched_cleanup.chmod(0o755)
+
+        blocked_file = resolved_root / "blocked-log-master"
+        blocked_file.write_text("x\n")
+        rec_master = subprocess.run(
+            [self.bash, wrapper_script, "cleanup", "cleanup.log", "--", self.bash, str(patched_cleanup)],
+            env={
+                **base_env,
+                "INPUT_LOG_DIR": str(blocked_file),
+                "RUNNER_TEMP": str(resolved_root / "missing-runner-temp"),
+                "CLUSTER_RUN_MASTER_RUNTIME_ROOT": str(master_root),
+                "INPUT_LAUNCH_MODE": "master",
+                "INPUT_NNODES": "2",
+                "INPUT_NAMESPACE": "ppu-sched",
+            },
+            text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(rec_master.returncode, 0, rec_master.stdout + rec_master.stderr)
+        self.assertFalse(own_rt.exists(), "Deterministic master_runtime_dir must be removed")
+        self.assertTrue(other_rt.is_dir(), "Other job master_runtime_dir must stay untouched")
+
+        if os.geteuid() != 0:
+            # Now make master_runtime_dir state unreadable (0000) when no master dir can be matched -> must run cleanup.sh and exit non-zero.
+            marker_ran = resolved_root / "cleanup-still-ran"
+            spy_clean = resolved_root / "spy-clean.sh"
+            spy_clean.write_text(f"#!/usr/bin/env bash\ntouch {shlex.quote(str(marker_ran))}\nexit 0\n")
+            spy_clean.chmod(0o755)
+            bad_m_dir = resolved_root / "unreadable-master-logs"
+            (bad_m_dir / "job-fc" / ".state").mkdir(parents=True, mode=0o700)
+            m_state = bad_m_dir / "job-fc" / ".state" / "master_runtime_dir"
+            m_state.write_text("/nonexistent")
+            m_state.chmod(0o000)
+            shutil.rmtree(runner_temp / f".cluster-run-state-{uid}", ignore_errors=True)
+            try:
+                fail_master = subprocess.run(
+                    [self.bash, wrapper_script, "cleanup", "cleanup.log", "--", str(spy_clean)],
+                    env={
+                        **base_env,
+                        "INPUT_LOG_DIR": str(bad_m_dir),
+                        "CLUSTER_RUN_MASTER_RUNTIME_ROOT": str(master_root),
+                        "INPUT_LAUNCH_MODE": "master",
+                        "INPUT_NNODES": "2",
+                    },
+                    text=True, capture_output=True, timeout=15,
+                )
+                self.assertTrue(marker_ran.is_file(), "cleanup.sh must still run on unreadable master state")
+                self.assertNotEqual(fail_master.returncode, 0)
+                self.assertIn("unable to verify master runtime directory cleanup", fail_master.stdout + fail_master.stderr)
+                self.assertNotIn(str(bad_m_dir), fail_master.stdout + fail_master.stderr)
+            finally:
+                if m_state.exists():
+                    m_state.chmod(0o600)
+
+        # Both-stores-lost master cleanup (no matching NAS runtime dir, no runner_state_dir) -> runs child & exits non-zero.
+        lost_marker = resolved_root / "cleanup-lost-ran"
+        lost_spy = resolved_root / "lost-spy.sh"
+        lost_spy.write_text(f"#!/usr/bin/env bash\ntouch {shlex.quote(str(lost_marker))}\nexit 0\n")
+        lost_spy.chmod(0o755)
+        lost_res = subprocess.run(
+            [self.bash, wrapper_script, "cleanup", "cleanup.log", "--", str(lost_spy)],
+            env={
+                **base_env,
+                "INPUT_LOG_DIR": str(blocked_file),
+                "RUNNER_TEMP": str(resolved_root / "missing-runner-temp-2"),
+                "CLUSTER_RUN_MASTER_RUNTIME_ROOT": str(master_root),
+                "INPUT_LAUNCH_MODE": "master",
+                "INPUT_NNODES": "2",
+            },
+            text=True, capture_output=True, timeout=15,
+        )
+        self.assertTrue(lost_marker.is_file(), "cleanup.sh must still run when both stores are unavailable")
+        self.assertNotEqual(lost_res.returncode, 0)
+        self.assertIn("unable to verify master runtime directory cleanup", lost_res.stdout + lost_res.stderr)
+
+        # Positive control 1: early failure after stage when log_dir fails but runner_state_dir exists cleanly without master_runtime_dir -> rc=0.
+        runner_state_early = runner_temp / f".cluster-run-state-{uid}" / "4001-1-job-fc"
+        runner_state_early.mkdir(parents=True, mode=0o700, exist_ok=True)
+        runner_state_early.chmod(0o700)
+        ok_early_after_stage = subprocess.run(
+            [self.bash, wrapper_script, "cleanup", "cleanup.log", "--", self.bash, "-c", "exit 0"],
+            env={
+                **base_env,
+                "INPUT_LOG_DIR": str(blocked_file),
+                "RUNNER_TEMP": str(runner_temp),
+                "CLUSTER_RUN_MASTER_RUNTIME_ROOT": str(master_root),
+                "INPUT_LAUNCH_MODE": "master",
+                "INPUT_NNODES": "2",
+            },
+            text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(ok_early_after_stage.returncode, 0, ok_early_after_stage.stdout + ok_early_after_stage.stderr)
+
+        # Positive control 2: pre-stage early failure with healthy empty log_dir and empty runner_temp -> rc=0.
+        fresh_log_dir = resolved_root / "fresh-empty-log-dir"
+        fresh_runner_temp = resolved_root / "fresh-empty-runner-temp"
+        fresh_log_dir.mkdir(mode=0o700)
+        fresh_runner_temp.mkdir(mode=0o700)
+        ok_pre_stage = subprocess.run(
+            [self.bash, wrapper_script, "cleanup", "cleanup.log", "--", self.bash, "-c", "exit 0"],
+            env={
+                **base_env,
+                "INPUT_LOG_DIR": str(fresh_log_dir),
+                "RUNNER_TEMP": str(fresh_runner_temp),
+                "CLUSTER_RUN_MASTER_RUNTIME_ROOT": str(master_root),
+                "INPUT_LAUNCH_MODE": "master",
+                "INPUT_NNODES": "2",
+            },
+            text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(ok_pre_stage.returncode, 0, ok_pre_stage.stdout + ok_pre_stage.stderr)
+
+    def test_with_log_dir_bash32_no_unbound_variable_on_rejections(self):
+        bash32 = "/bin/bash" if Path("/bin/bash").is_file() else self.bash
+        resolved_ws = self.workspace.resolve()
+        wrapper_script = str(ACTION / "scripts" / "with-log-dir.sh")
+        for bad_path in (str(resolved_ws), str(resolved_ws / "sub"), "/", "rel/path", "/tmp/../etc"):
+            for cmd_args in (["--init-dir"], ["submit", "submit.log", "--", "/bin/true"]):
+                with self.subTest(bad_path=bad_path, mode=cmd_args[0]):
+                    res = subprocess.run(
+                        [bash32, wrapper_script, *cmd_args],
+                        env={**self.env, "GITHUB_WORKSPACE": str(resolved_ws), "INPUT_LOG_DIR": bad_path},
+                        text=True, capture_output=True, timeout=10,
+                    )
+                    self.assertNotEqual(res.returncode, 0)
+                    out = res.stdout + res.stderr
+                    self.assertNotIn("unbound variable", out)
+                    self.assertNotIn("No such file or directory", out)
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--fake":

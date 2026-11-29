@@ -56,9 +56,9 @@ _normalize_log_dir() {
 _check_no_symlink_prefix() {
   local dir="$1"
   local _cur="" _seg
-  local -a _segs
+  local -a _segs=()
   IFS='/' read -ra _segs <<< "${dir#/}"
-  for _seg in "${_segs[@]}"; do
+  for _seg in "${_segs[@]+"${_segs[@]}"}"; do
     [ -n "$_seg" ] || continue
     _cur="${_cur}/${_seg}"
     if [ -L "$_cur" ]; then
@@ -71,11 +71,12 @@ _check_no_symlink_prefix() {
 }
 
 validate_and_init_log_dir() {
-  local dir allow_chmod_fallback="${1:-false}"
-  dir="$(_normalize_log_dir "${INPUT_LOG_DIR:-}")"
+  local dir="" allow_chmod_fallback="${1:-false}"
+  dir="$(_normalize_log_dir "${INPUT_LOG_DIR:-}")" || exit 1
+  [ -n "$dir" ] || exit 1
   _check_no_symlink_prefix "$dir"
   umask 077
-  mkdir -p -- "$dir"
+  mkdir -p -- "$dir" || _reject_log_dir "Unable to create log_dir"
   _check_no_symlink_prefix "$dir"
   if [ ! -d "$dir" ] || [ ! -w "$dir" ]; then
     _reject_log_dir "log_dir is not a writable directory"
@@ -211,30 +212,52 @@ if [ "$cleanup_log_fallback" = false ] && [ -n "$log_dir" ]; then
   fi
 fi
 
-if [ -n "$job_log_dir" ]; then
-  if ! _ensure_private_subdir "${job_log_dir}/.state"; then
-    if [ "$phase" != "cleanup" ]; then
-      umask "$_orig_umask"
-      _reject_log_dir "Unable to initialize per-job private state directory"
+_log_state_unavailable=false
+if [ "$phase" = "cleanup" ] || [ "$phase" = "summary" ]; then
+  if [ "$cleanup_log_fallback" = true ] || [ -z "$job_log_dir" ]; then
+    _log_state_unavailable=true
+  elif [ -L "${job_log_dir}/.state" ]; then
+    _log_state_unavailable=true
+  elif [ -e "${job_log_dir}/.state" ]; then
+    if [ -d "${job_log_dir}/.state" ] && [ -r "${job_log_dir}/.state" ] && [ -w "${job_log_dir}/.state" ] && [ -x "${job_log_dir}/.state" ]; then
+      log_state_dir="${job_log_dir}/.state"
+    else
+      _log_state_unavailable=true
     fi
+  fi
+elif [ -n "$job_log_dir" ]; then
+  if ! _ensure_private_subdir "${job_log_dir}/.state"; then
+    _log_state_unavailable=true
+    umask "$_orig_umask"
+    _reject_log_dir "Unable to initialize per-job private state directory"
   else
     log_state_dir="${job_log_dir}/.state"
   fi
+else
+  _log_state_unavailable=true
 fi
 
 # Independent runner-local backup state so cleanup recovers paths even if log_dir fails.
 runner_state_dir=""
 _runner_base="$(cd -P -- "${RUNNER_TEMP:-/tmp}" 2>/dev/null && pwd -P || true)"
-if [ -n "$_runner_base" ] && [ -d "$_runner_base" ] && [ -w "$_runner_base" ] && [ -n "$_safe_job_name" ]; then
+if [ -n "$_runner_base" ] && [ -d "$_runner_base" ] && [ -n "$_safe_job_name" ]; then
   _uid="${EUID:-$(id -u)}"
   _run_id="${GITHUB_RUN_ID:-0}"
   _run_attempt="${GITHUB_RUN_ATTEMPT:-1}"
   if _is_safe_token "$_uid" && _is_safe_token "$_run_id" && _is_safe_token "$_run_attempt"; then
     _state_parent="${_runner_base}/.cluster-run-state-${_uid}"
-    if _ensure_private_subdir "$_state_parent" && [ -O "$_state_parent" ]; then
-      _candidate_runner_state="${_state_parent}/${_run_id}-${_run_attempt}-${_safe_job_name}"
-      if _ensure_private_subdir "$_candidate_runner_state" && [ -O "$_candidate_runner_state" ]; then
+    _candidate_runner_state="${_state_parent}/${_run_id}-${_run_attempt}-${_safe_job_name}"
+    if [ "$phase" = "cleanup" ] || [ "$phase" = "summary" ]; then
+      if [ -d "$_state_parent" ] && [ ! -L "$_state_parent" ] && [ -O "$_state_parent" ] && \
+         [ -d "$_candidate_runner_state" ] && [ ! -L "$_candidate_runner_state" ] && [ -O "$_candidate_runner_state" ] && \
+         [ -r "$_candidate_runner_state" ] && [ -x "$_candidate_runner_state" ]; then
         runner_state_dir="$_candidate_runner_state"
+      fi
+    elif [ -w "$_runner_base" ]; then
+      if _ensure_private_subdir "$_state_parent" && [ -O "$_state_parent" ]; then
+        if _ensure_private_subdir "$_candidate_runner_state" && [ -O "$_candidate_runner_state" ]; then
+          runner_state_dir="$_candidate_runner_state"
+        fi
       fi
     fi
   fi
@@ -271,7 +294,7 @@ fi
 
 _write_state() {
   local key="$1" val="$2"
-  local d tmp dst
+  local d tmp dst saved=false
   for d in "$log_state_dir" "$runner_state_dir"; do
     [ -n "$d" ] || continue
     dst="${d}/${key}"
@@ -280,11 +303,12 @@ _write_state() {
     fi
     tmp="${d}/.${key}.tmp.$$"
     if { rm -f -- "$tmp" && printf '%s' "$val" > "$tmp" && chmod 0600 "$tmp" && mv -f -- "$tmp" "$dst"; } 2>/dev/null; then
-      :
+      saved=true
     else
       rm -f -- "$tmp" 2>/dev/null || true
     fi
   done
+  [ "$saved" = true ]
 }
 
 _clear_state() {
@@ -297,6 +321,10 @@ _clear_state() {
     fi
   done
 }
+
+_cleanup_stage_state_unreadable=false
+_cleanup_master_state_unreadable=false
+_cleanup_master_unverified=false
 
 _read_state() {
   local key="$1" out_var="$2"
@@ -321,6 +349,10 @@ _read_state() {
   done
   if [ "$found" = false ] && [ "$had_unreadable" = true ]; then
     if [ "$phase" = "cleanup" ]; then
+      case "$key" in
+        source_stage_dir) _cleanup_stage_state_unreadable=true ;;
+        master_runtime_dir) _cleanup_master_state_unreadable=true ;;
+      esac
       printf '::warning::[cluster-run] phase=cleanup unable to read private %s state; continuing resource cleanup\n' "$key" >&3
     else
       umask "$_orig_umask"
@@ -352,15 +384,13 @@ case "$phase" in
       _read_state master_runtime_dir MASTER_RUNTIME_DIR
       export MASTER_RUNTIME_DIR
     fi
-    if [ -n "$_outer_github_output" ]; then
-      _priv_output_file="$(mktemp "${_tmp_state_base}/.cluster-run-out.XXXXXX" 2>/dev/null || true)"
-      if [ -z "$_priv_output_file" ]; then
-        umask "$_orig_umask"
-        _reject_log_dir "Unable to allocate private output capture file"
-      fi
-      chmod 0600 "$_priv_output_file" 2>/dev/null || true
-      export GITHUB_OUTPUT="$_priv_output_file"
+    _priv_output_file="$(mktemp "${_tmp_state_base}/.cluster-run-out.XXXXXX" 2>/dev/null || true)"
+    if [ -z "$_priv_output_file" ]; then
+      umask "$_orig_umask"
+      _reject_log_dir "Unable to allocate private output capture file"
     fi
+    chmod 0600 "$_priv_output_file" 2>/dev/null || true
+    export GITHUB_OUTPUT="$_priv_output_file"
     ;;
   cleanup)
     _read_state source_stage_dir SOURCE_STAGE_DIR
@@ -375,6 +405,32 @@ case "$phase" in
     export SOURCE_STAGE_DIR
     if [ -z "${MASTER_RUNTIME_DIR:-}" ]; then
       _read_state master_runtime_dir MASTER_RUNTIME_DIR
+      if [ -z "${MASTER_RUNTIME_DIR:-}" ] && [ "${INPUT_LAUNCH_MODE:-}" = "master" ] && \
+         [[ "${INPUT_NNODES:-0}" =~ ^[0-9]+$ ]] && [ "${INPUT_NNODES:-0}" -gt 1 ] && \
+         [ -n "$_safe_job_name" ] && _is_safe_token "${GITHUB_RUN_ID:-}" && _is_safe_token "${GITHUB_RUN_ATTEMPT:-}"; then
+        _master_root="${CLUSTER_RUN_MASTER_RUNTIME_ROOT:-/wl_nas/devops/runtime/master}"
+        _master_prefix="${_master_root%/}/${_safe_job_name}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-"
+        _was_nullglob=false
+        shopt -q nullglob && _was_nullglob=true
+        shopt -s nullglob
+        _match_count=0
+        _matched_dir=""
+        for _cand in "${_master_prefix}"????????????????; do
+          [ -e "$_cand" ] || continue
+          _match_count=$((_match_count + 1))
+          if [ "$_match_count" -eq 1 ] && [ -d "$_cand" ] && [ ! -L "$_cand" ]; then
+            _matched_dir="$_cand"
+          else
+            _matched_dir=""
+          fi
+        done
+        [ "$_was_nullglob" = true ] || shopt -u nullglob
+        if [ "$_match_count" -eq 1 ] && [ -n "$_matched_dir" ]; then
+          MASTER_RUNTIME_DIR="$_matched_dir"
+        elif [ "$_match_count" -gt 1 ]; then
+          _cleanup_master_unverified=true
+        fi
+      fi
       export MASTER_RUNTIME_DIR
     fi
     ;;
@@ -433,17 +489,24 @@ fi
 
 _flush_private_outputs() {
   [ -n "$_priv_output_file" ] || return 0
-  if [ -f "$_priv_output_file" ] && [ ! -L "$_priv_output_file" ] && command -v python3 >/dev/null 2>&1; then
-    local _extracted_file
+  local _flush_rc=0
+  local _extracted_file=""
+  if [ -L "$_priv_output_file" ] || [ ! -f "$_priv_output_file" ] || ! command -v python3 >/dev/null 2>&1; then
+    _flush_rc=1
+  else
     _extracted_file="$(mktemp "${_tmp_state_base}/.cluster-run-ext.XXXXXX" 2>/dev/null || true)"
-    if [ -n "$_extracted_file" ]; then
+    if [ -z "$_extracted_file" ]; then
+      _flush_rc=1
+    else
       chmod 0600 "$_extracted_file" 2>/dev/null || true
-      python3 -B - "$_priv_output_file" "$_outer_github_output" "$_extracted_file" <<'PY' || true
+      if ! python3 -B - "$_priv_output_file" "$_outer_github_output" "$_extracted_file" 2>/dev/null <<'PY'
 import json
 import sys
 from pathlib import Path
 
-priv_path, outer_path, extracted_path = map(Path, sys.argv[1:4])
+priv_path = Path(sys.argv[1])
+raw_outer = sys.argv[2]
+extracted_path = Path(sys.argv[3])
 private_keys = {"master_runtime_dir", "queue_reason"}
 lines = priv_path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
 public_chunks = []
@@ -480,42 +543,67 @@ while i < n:
         public_chunks.append(line)
         i += 1
 
-if outer_path and str(outer_path):
-    with outer_path.open("a", encoding="utf-8") as fh:
+if raw_outer:
+    with Path(raw_outer).open("a", encoding="utf-8") as fh:
         fh.writelines(public_chunks)
 extracted_path.write_text(json.dumps(captured), encoding="utf-8")
 PY
-      local _k _v
-      for _k in master_runtime_dir queue_reason; do
-        _v="$(python3 -B -c 'import json, sys; d=json.loads(open(sys.argv[1]).read() or "{}"); print(d.get(sys.argv[2], ""), end="")' "$_extracted_file" "$_k" 2>/dev/null || true)"
-        if [ -n "$_v" ]; then
-          _write_state "$_k" "$_v"
-        fi
-      done
-      rm -f -- "$_extracted_file" 2>/dev/null || true
+      then
+        _flush_rc=1
+      else
+        local _k _v _py_rc=0
+        for _k in master_runtime_dir queue_reason; do
+          set +e
+          _v="$(python3 -B -c 'import json, sys; d=json.loads(open(sys.argv[1], encoding="utf-8").read() or "{}"); print(d.get(sys.argv[2], ""), end="")' "$_extracted_file" "$_k" 2>/dev/null)"
+          _py_rc=$?
+          set -e
+          if [ "$_py_rc" -ne 0 ]; then
+            _flush_rc=1
+            break
+          fi
+          if [ -n "$_v" ]; then
+            if ! _write_state "$_k" "$_v"; then
+              _flush_rc=1
+              break
+            fi
+          fi
+        done
+      fi
     fi
   fi
-  rm -f -- "$_priv_output_file" 2>/dev/null || true
+  rm -f -- "$_extracted_file" "$_priv_output_file" 2>/dev/null || true
+  if [ "$_flush_rc" -ne 0 ]; then
+    printf '::error::[cluster-run] phase=%s unable to persist step outputs or private state\n' "$phase" >&3
+    return 1
+  fi
+  return 0
 }
 
 _finalize_phase_state() {
   local _exit_rc="$1"
+  local _fin_status=0
   case "$phase" in
     stage)
-      if [ "$_exit_rc" -eq 0 ] && [ -n "$_priv_stage_env" ] && [ -f "$_priv_stage_env" ] && [ ! -L "$_priv_stage_env" ]; then
-        local _k _v _staged=""
-        if { exec 5<"$_priv_stage_env"; } 2>/dev/null; then
-          while IFS='=' read -r _k _v; do
-            if [ "$_k" = "SOURCE_STAGE_DIR" ]; then
-              _staged="$_v"
-            fi
-          done <&5
-          exec 5<&-
-        fi
-        if [ -n "$_staged" ]; then
-          _write_state source_stage_dir "$_staged"
+      if [ "$_exit_rc" -eq 0 ]; then
+        if [ -n "$_priv_stage_env" ] && [ -f "$_priv_stage_env" ] && [ ! -L "$_priv_stage_env" ]; then
+          local _k _v _staged=""
+          if { exec 5<"$_priv_stage_env"; } 2>/dev/null; then
+            while IFS='=' read -r _k _v || [ -n "$_k" ]; do
+              if [ "$_k" = "SOURCE_STAGE_DIR" ]; then
+                _staged="$_v"
+              fi
+            done <&5
+            exec 5<&-
+          fi
+          if [ -z "$_staged" ] || ! _write_state source_stage_dir "$_staged"; then
+            _clear_state source_stage_dir
+            printf '::error::[cluster-run] phase=stage unable to persist private source_stage_dir state\n' >&3
+            _fin_status=1
+          fi
         else
           _clear_state source_stage_dir
+          printf '::error::[cluster-run] phase=stage private staging env file missing or unreadable\n' >&3
+          _fin_status=1
         fi
       else
         _clear_state source_stage_dir
@@ -523,14 +611,27 @@ _finalize_phase_state() {
       [ -z "$_priv_stage_env" ] || rm -f -- "$_priv_stage_env" 2>/dev/null || true
       ;;
     submit|monitor)
-      _flush_private_outputs
+      if ! _flush_private_outputs; then
+        _fin_status=1
+      fi
       ;;
     cleanup)
       if [ -z "${SOURCE_STAGE_DIR:-}" ] || [ ! -e "${SOURCE_STAGE_DIR:-}" ]; then
         _clear_state source_stage_dir
       fi
-      if [ -z "${MASTER_RUNTIME_DIR:-}" ] || [ ! -e "${MASTER_RUNTIME_DIR:-}" ]; then
+      if [ "$_cleanup_master_state_unreadable" = false ] && \
+         { [ -z "${MASTER_RUNTIME_DIR:-}" ] || [ ! -e "${MASTER_RUNTIME_DIR:-}" ]; }; then
         _clear_state master_runtime_dir
+      fi
+      if [ "${INPUT_LAUNCH_MODE:-}" = "master" ] && \
+         [[ "${INPUT_NNODES:-0}" =~ ^[0-9]+$ ]] && [ "${INPUT_NNODES:-0}" -gt 1 ] && \
+         [ -z "${MASTER_RUNTIME_DIR:-}" ]; then
+        if [ "$_cleanup_master_state_unreadable" = true ] || \
+           [ "$_cleanup_master_unverified" = true ] || \
+           { [ "$_log_state_unavailable" = true ] && [ -z "$runner_state_dir" ]; }; then
+          printf '::error::[cluster-run] phase=cleanup unable to verify master runtime directory cleanup\n' >&3
+          _fin_status=1
+        fi
       fi
       ;;
     summary)
@@ -539,6 +640,7 @@ _finalize_phase_state() {
       if [ -n "$runner_state_dir" ]; then rmdir "$runner_state_dir" 2>/dev/null || true; fi
       ;;
   esac
+  return "$_fin_status"
 }
 
 child_pid=""
@@ -566,7 +668,9 @@ _on_signal() {
     child_pid=""
   fi
   umask 077
+  set +e
   _finalize_phase_state "$_rc"
+  set -e
   umask "$_orig_umask"
   printf '[cluster-run] phase=%s status=cancelled rc=%s\n' "$phase" "$_rc" >&3
   exit "$_rc"
@@ -617,8 +721,15 @@ child_pid=""
 stop_keepalive
 
 umask 077
+set +e
 _finalize_phase_state "$rc"
+_fin_rc=$?
+set -e
 umask "$_orig_umask"
+
+if [ "$rc" -eq 0 ] && [ "$_fin_rc" -ne 0 ]; then
+  rc="$_fin_rc"
+fi
 
 if [ "$rc" -eq 0 ]; then
   printf '[cluster-run] phase=%s status=completed\n' "$phase" >&3
