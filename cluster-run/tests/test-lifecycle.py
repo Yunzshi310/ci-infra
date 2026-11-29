@@ -282,7 +282,9 @@ class LifecycleTests(unittest.TestCase):
             INPUT_TIMEOUT_MINUTES="1", JOB_START_TIME=str(EPOCH),
             JOB_DEADLINE=str(EPOCH + 60), GITHUB_REPOSITORY="fixture/repository",
             GITHUB_JOB_NAME="lifecycle-test",
-            GITHUB_ACTION_PATH=str(self.root))
+            GITHUB_ACTION_PATH=str(self.root),
+            GITHUB_WORKFLOW_NAME="Fixture Workflow",
+            MATRIX_JSON='{"board": "OAM-810E"}')
         self.processes = []
         self.addCleanup(self.stop_processes)
 
@@ -836,6 +838,25 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(record["status"], "timeout")
         self.assertEqual(record["nnodes"], 2)
         self.assertFalse(any(call["args"][0] in ("create", "delete") for call in self.calls("kubectl")))
+
+    def test_record_carries_workflow_and_matrix_identity(self):
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, _, text = self.run_script("submit.sh")
+        self.assertEqual(rc, 0, text)
+        record = json.loads((self.root / "tasks" / (self.env["JOB_NAME"] + ".json")).read_text())
+        self.assertEqual(record["github_job"], "lifecycle-test")
+        self.assertEqual(record["workflow"], "Fixture Workflow")
+        self.assertEqual(record["job_matrix"], "OAM-810E")
+
+    def test_record_identity_json_encodes_control_characters(self):
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, _, text = self.run_script(
+            "submit.sh", GITHUB_WORKFLOW_NAME='WF "quote"\nline2',
+            MATRIX_JSON='{"board": "a\\tb\\nc"}')
+        self.assertEqual(rc, 0, text)
+        record = json.loads((self.root / "tasks" / (self.env["JOB_NAME"] + ".json")).read_text())
+        self.assertEqual(record["workflow"], 'WF "quote"\nline2')
+        self.assertEqual(record["job_matrix"], "a\tb\nc")
 
     def test_rack_logging_falls_back_when_node_query_fails(self):
         self.configure([pod(0, scheduled=EPOCH)], node_query_error=42)

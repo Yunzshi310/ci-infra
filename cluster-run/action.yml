@@ -363,6 +363,8 @@ runs:
         GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
         GITHUB_REPOSITORY: ${{ github.repository }}
         GITHUB_JOB_NAME: ${{ github.job }}
+        GITHUB_WORKFLOW_NAME: ${{ github.workflow }}
+        MATRIX_JSON: ${{ toJSON(matrix) }}
         JOB_NAME: ${{ steps.naming.outputs.job_name }}
         INPUT_DMESG_POLICY: ${{ inputs.dmesg_policy }}
         USER_ENV_JSON: ${{ toJSON(env) }}

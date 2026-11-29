@@ -170,6 +170,17 @@ fi
 
 RUN_ID="${GITHUB_RUN_ID:-0}"
 RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-1}"
+# Workflow display name and the first matrix value, recorded so the dashboard can
+# distinguish matrix rows that share the same job key. jq emits each as a JSON
+# string literal (already required by this action) so quotes, tabs and newlines
+# stay valid JSON; write_task_record passes them to jq -n via --argjson.
+WORKFLOW_NAME_JSON=$(printf '%s' "${GITHUB_WORKFLOW_NAME:-}" | jq -Rs '.')
+JOB_MATRIX_JSON='""'
+if [ -n "${MATRIX_JSON:-}" ] && [ "${MATRIX_JSON}" != "null" ]; then
+  JOB_MATRIX_JSON=$(printf '%s' "$MATRIX_JSON" | jq -c \
+    'if type == "object" then ([.[] | select(. != null and (tostring | length > 0))][0] // "" | tostring) else "" end' \
+    2>/dev/null || echo '""')
+fi
 JOB_NAME="${JOB_NAME:-}"
 if [ -z "$JOB_NAME" ]; then
   log_error "JOB_NAME is empty (expected from the Resolve job name step)"
@@ -694,6 +705,8 @@ write_task_record() {
     --arg repo "$GITHUB_REPOSITORY" \
     --arg job_name "$JOB_NAME" \
     --arg github_job "$GITHUB_JOB_NAME" \
+    --argjson workflow "$WORKFLOW_NAME_JSON" \
+    --argjson job_matrix "$JOB_MATRIX_JSON" \
     --arg pod_name "${JOB_NAME}-worker-0" \
     --arg namespace "$NAMESPACE" \
     --argjson ppu_per_node "$NPROC" \
@@ -701,7 +714,8 @@ write_task_record() {
     --argjson ppu_total "$(( NNODES * NPROC ))" \
     --arg start_time "$(date +%Y-%m-%dT%H:%M:%S%z)" \
     '{run_id: $run_id, run_attempt: $run_attempt, repo: $repo, job_name: $job_name,
-      github_job: $github_job, pod_name: $pod_name, namespace: $namespace,
+      github_job: $github_job, workflow: $workflow, job_matrix: $job_matrix,
+      pod_name: $pod_name, namespace: $namespace,
       ppu_per_node: $ppu_per_node, nnodes: $nnodes, ppu_total: $ppu_total,
       start_time: $start_time, status: "pending"}' > "$tmp" \
     && mv -f "$tmp" "$TASK_FILE"; then
