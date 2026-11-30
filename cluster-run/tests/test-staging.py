@@ -4,10 +4,12 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 
 
@@ -138,7 +140,7 @@ class StagingTests(unittest.TestCase):
 
     def stage(self, paths=""):
         env = dict(self.env, ARTIFACT_PATHS=paths)
-        script = self.step("Stage source to NAS").replace("/wl_nas/devops", str(self.nas))
+        script = (ACTION / "scripts" / "stage-source.sh").read_text().replace("/wl_nas/devops", str(self.nas))
         script = script.replace("/tmp/source-", str(self.root / "source-"))
         return self.shell(script, env)
 
@@ -295,7 +297,7 @@ class StagingTests(unittest.TestCase):
             (self.bin / tool).symlink_to(shutil.which(tool))
         self.fake("timeout")
         self.env["PATH"] = str(self.bin)
-        script = self.step("Setup kubectl").replace("/opt/bin", str(self.root / "opt" / "bin"))
+        script = (ACTION / "scripts" / "setup-kubectl.sh").read_text().replace("/opt/bin", str(self.root / "opt" / "bin"))
         script = script.replace("/tmp/kubectl", str(self.root / "downloaded-kubectl"))
         return script.replace("/usr/local/bin/kubectl", str(self.root / "system-kubectl"))
 
@@ -374,7 +376,8 @@ class StagingTests(unittest.TestCase):
         self.fake("kubectl")
         self.fake("timeout")
         scripts = [step["run"] for job in self.workflow["jobs"].values() for step in job["steps"]
-                   if "kubectl get pods" in step.get("run", "") and "-o json" not in step.get("run", "")]
+                   if "kubectl get pods" in step.get("run", "") and "-o json" not in step.get("run", "")
+                   and "LOG_DIR" not in step.get("env", {})]
         self.assertTrue(scripts)
         env = dict(self.env)
         for script in scripts:
@@ -417,7 +420,7 @@ class StagingTests(unittest.TestCase):
         existing = {"nnodes", "nproc_per_node", "command", "image", "namespace", "timeout_minutes",
                     "host_volumes", "extra_env", "master_port", "cleanup_policy", "source_dir",
                     "node_selector", "container_options", "artifact_paths", "job_suffix", "dmesg_policy",
-                    "rack_policy", "rack_count"}
+                    "rack_policy", "rack_count", "log_dir"}
         self.assertEqual(set(self.action["inputs"]) - existing, {"launch_mode", "setup_command", "ssh_port"})
         for key, default in (("launch_mode", "each-node"), ("setup_command", ""), ("ssh_port", "2222")):
             self.assertEqual(str(self.action["inputs"][key]["default"]), default)
@@ -721,6 +724,175 @@ class StagingTests(unittest.TestCase):
             "contains(format(',{0},', inputs.node_selector), ',board-type=ZW-810E,')) && '810E'",
             step["name"])
         self.assertIn("',board-type=ZW-M890P,') && '890P' || 'PPU'", step["name"])
+
+    def test_log_dir_input_contract_and_step_wiring(self):
+        log_input = self.action["inputs"]["log_dir"]
+        self.assertEqual(log_input["default"], "")
+        self.assertIs(log_input.get("required", False), False)
+        steps = self.action["runs"]["steps"]
+        by_id = {step["id"]: step for step in steps if "id" in step}
+        by_name = {step["name"]: step for step in steps if "name" in step}
+        wired = [by_name["Setup kubectl"], by_name["Stage source to NAS"], by_id["submit"],
+                 by_id["monitor"], by_id["cleanup"], by_name["Print PPU usage summary"],
+                 by_name["Print dmesg logs"]]
+        for step in wired:
+            self.assertEqual(step["env"]["INPUT_LOG_DIR"], "${{ inputs.log_dir }}")
+            self.assertIn('with-log-dir.sh"', step["run"])
+        self.assertIn("setup-kubectl.sh", by_name["Setup kubectl"]["run"])
+        self.assertIn("stage-source.sh", by_name["Stage source to NAS"]["run"])
+        for step in steps:
+            self.assertNotIn("/wl_nas", step.get("run", ""))
+
+    def wrapper(self, phase, logfile, cmd):
+        return [self.bash, str(ACTION / "scripts" / "with-log-dir.sh"), phase, logfile, "--",
+                self.bash, "-c", cmd]
+
+    def test_with_log_dir_empty_is_transparent(self):
+        env_file = self.root / "outer-env"
+        out_file = self.root / "outer-out"
+        env = dict(self.env, INPUT_LOG_DIR="", GITHUB_ENV=str(env_file), GITHUB_OUTPUT=str(out_file))
+        cmd = "echo visible-stdout; echo visible-stderr >&2; echo K=V >> \"$GITHUB_ENV\"; echo job_status=succeeded >> \"$GITHUB_OUTPUT\""
+        result = subprocess.run(self.wrapper("submit", "submit.log", cmd),
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("visible-stdout", result.stdout)
+        self.assertIn("visible-stderr", result.stderr)
+        self.assertEqual(env_file.read_text(), "K=V\n")
+        self.assertEqual(out_file.read_text(), "job_status=succeeded\n")
+
+    def test_with_log_dir_redirects_console_and_preserves_state(self):
+        resolved_root = self.root.resolve()
+        log_dir = resolved_root / "private-logs"
+        env_file = self.root / "outer-env"
+        out_file = self.root / "outer-out"
+        marker = "internal-node-01 /wl_nas/devops/secret"
+        env = dict(self.env, INPUT_LOG_DIR=str(log_dir), GITHUB_ENV=str(env_file),
+                   GITHUB_OUTPUT=str(out_file), PRIVATE_MARKER=marker)
+        cmd = ('umask 0022; echo "worker $PRIVATE_MARKER"; echo "err $PRIVATE_MARKER" >&2; '
+               'echo "SOURCE_STAGE_DIR=/wl_nas/devops/x/source.tar.gz" >> "$GITHUB_ENV"; '
+               'echo "job_status=succeeded" >> "$GITHUB_OUTPUT"; '
+               'echo "master_runtime_dir=/wl_nas/devops/runtime/master/j1" >> "$GITHUB_OUTPUT"; '
+               'echo "task_pods=fixture-job-worker-0" >> "$GITHUB_OUTPUT"; '
+               'echo "unscheduled_pods=0" >> "$GITHUB_OUTPUT"; '
+               'touch "$INPUT_LOG_DIR/child-file"')
+        result = subprocess.run(self.wrapper("monitor", "monitor.log", cmd),
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertNotIn(marker, combined)
+        self.assertEqual(result.stdout.splitlines(),
+                         ["[cluster-run] phase=monitor status=started",
+                          "::add-mask::/wl_nas/devops/x/source.tar.gz",
+                          "::add-mask::/wl_nas/devops/runtime/master/j1",
+                          "::add-mask::fixture-job-worker-0",
+                          "[cluster-run] phase=monitor status=completed"])
+        self.assertEqual(result.stderr, "")
+        self.assertNotIn("::add-mask::0", result.stdout)
+        self.assertEqual(env_file.read_text(), "SOURCE_STAGE_DIR=/wl_nas/devops/x/source.tar.gz\n")
+        self.assertEqual(out_file.read_text(),
+                         "job_status=succeeded\nmaster_runtime_dir=/wl_nas/devops/runtime/master/j1\n"
+                         "task_pods=fixture-job-worker-0\nunscheduled_pods=0\n")
+        job_dir = log_dir / "fixture-job"
+        log_text = (job_dir / "monitor.log").read_text()
+        self.assertIn(marker, log_text)
+        self.assertEqual((job_dir / "monitor.log").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(job_dir.stat().st_mode & 0o777, 0o700)
+        # Caller umask restored: child-created files keep standard permissions.
+        self.assertEqual((log_dir / "child-file").stat().st_mode & 0o777, 0o644)
+
+    def test_with_log_dir_propagates_failure_exit_code(self):
+        log_dir = self.root.resolve() / "fail-logs"
+        env = dict(self.env, INPUT_LOG_DIR=str(log_dir))
+        result = subprocess.run(self.wrapper("submit", "submit.log", "echo boom >&2; exit 7"),
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 7)
+        self.assertNotIn("boom", result.stdout + result.stderr)
+        self.assertIn("::error::[cluster-run] phase=submit status=failed rc=7", result.stdout)
+        self.assertIn("boom", (log_dir / "fixture-job" / "submit.log").read_text())
+
+    def test_with_log_dir_rejects_unsafe_paths(self):
+        resolved_root = self.root.resolve()
+        workspace = self.workspace.resolve()
+        symlink_dir = resolved_root / "sym-logs"
+        symlink_dir.symlink_to(resolved_root)
+        regular = resolved_root / "not-a-dir"
+        regular.write_text("file\n")
+        env = dict(self.env, GITHUB_WORKSPACE=str(workspace))
+        cases = ("relative-logs", "/", "/tmp/../logs", "/tmp/./logs", "/tmp//logs",
+                 "line\nbreak", str(workspace), str(workspace / "sub"),
+                 str(symlink_dir), str(regular), str(regular / "child"))
+        for candidate in cases:
+            with self.subTest(log_dir=candidate):
+                result = subprocess.run(
+                    self.wrapper("submit", "submit.log", "echo ok"),
+                    env=dict(env, INPUT_LOG_DIR=candidate), text=True, capture_output=True, timeout=15)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("::error::", result.stdout + result.stderr)
+                self.assertNotIn("ok", result.stdout)
+
+    def test_with_log_dir_forwards_process_group_signal(self):
+        log_dir = self.root.resolve() / "sig-logs"
+        marker = self.root / "child-terminated"
+        env = dict(self.env, INPUT_LOG_DIR=str(log_dir))
+        cmd = f"trap 'echo term > {shlex.quote(str(marker))}; exit 42' TERM; echo ready; while true; do sleep 1; done"
+        proc = subprocess.Popen(self.wrapper("submit", "submit.log", cmd),
+                                env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True)
+        log_path = log_dir / "fixture-job" / "submit.log"
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not (log_path.is_file() and "ready" in log_path.read_text()):
+            time.sleep(0.05)
+        os.killpg(proc.pid, signal.SIGTERM)
+        out, err = proc.communicate(timeout=10)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not marker.is_file():
+            time.sleep(0.05)
+        self.assertTrue(marker.is_file(), "Child must receive the process-group SIGTERM")
+        self.assertEqual(marker.read_text().strip(), "term")
+        self.assertEqual(proc.returncode, 42, "Wrapper must wait for the child handler and propagate its exit code")
+
+    def test_with_log_dir_cleanup_falls_back_when_logging_unavailable(self):
+        resolved_root = self.root.resolve()
+        blocked = resolved_root / "not-a-dir"
+        blocked.write_text("file\n")
+        done_marker = resolved_root / "cleanup-ran"
+        env = dict(self.env, INPUT_LOG_DIR=str(blocked))
+        cmd = f"echo cleaned > {shlex.quote(str(done_marker))}"
+        result = subprocess.run(self.wrapper("cleanup", "cleanup.log", cmd),
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(done_marker.is_file(), "cleanup must run even when private logging is unavailable")
+        self.assertIn("::warning::", result.stdout)
+        self.assertNotIn(str(blocked), result.stdout + result.stderr)
+        # Non-cleanup phases fail closed on the same invalid directory.
+        result = subprocess.run(self.wrapper("submit", "submit.log", "echo ok"),
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_with_log_dir_rejects_symlinked_job_directory(self):
+        resolved_root = self.root.resolve()
+        log_dir = resolved_root / "sym-job-logs"
+        log_dir.mkdir()
+        (log_dir / "fixture-job").symlink_to(self.workspace.resolve())
+        env = dict(self.env, INPUT_LOG_DIR=str(log_dir))
+        result = subprocess.run(self.wrapper("submit", "submit.log", "echo ok"),
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("::error::", result.stdout)
+        self.assertFalse((self.workspace / "submit.log").exists())
+
+    def test_with_log_dir_open_failure_is_path_free(self):
+        resolved_root = self.root.resolve()
+        log_dir = resolved_root / "open-fail-logs"
+        job_dir = log_dir / "fixture-job"
+        job_dir.mkdir(parents=True)
+        (job_dir / "submit.log").mkdir()
+        env = dict(self.env, INPUT_LOG_DIR=str(log_dir))
+        result = subprocess.run(self.wrapper("submit", "submit.log", "echo ok"),
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("::error::", result.stdout)
+        self.assertNotIn(str(log_dir), result.stdout + result.stderr)
 
     def test_yaml_inline_bash_syntax(self):
         scripts = [step["run"] for step in self.action["runs"]["steps"] if "run" in step]

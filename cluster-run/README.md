@@ -125,11 +125,39 @@ that name. Existing destinations are kept as-is, while missing paths are warning
 | `artifact_paths` | no | | Extra paths (one per line) staged with the source |
 | `job_suffix` | no | | Readable segment of resource names; a unique hash is always appended |
 | `dmesg_policy` | no | `never` | No logs with `never`; either `on_failure` or `always` enables collection, printing and NAS storage |
+| `log_dir` | no | | Runner-local absolute directory outside `GITHUB_WORKSPACE`; when set, detailed step logs go to private files instead of the workflow console |
 
 Changing `cleanup_policy` cannot keep pods or other job resources, which are removed
 for all terminal states. The current implementation treats `on_failure` exactly like
 `always`: kernel logs also remain on NAS after successful execution, not just after
 an error, deadline or cancellation.
+
+### `log_dir`
+
+For public repositories that must not print internal cluster paths, node names, or raw
+worker output to the workflow console, set `log_dir` to an absolute directory outside
+`GITHUB_WORKSPACE` (and outside its resolved physical path). The directory is created
+with `0700` permissions and each log file with `0600`, while the caller's original
+`umask` is restored so NAS staging and dashboard records keep standard permissions.
+
+- Detailed output from every phase is redirected into per-job files under
+  `${log_dir}/${job_name}/`: `stage.log`, `submit.log`, `monitor.log`, `cleanup.log`,
+  `summary.log`, and (when `dmesg_policy != 'never'`) `dmesg.log`. `Setup kubectl` writes
+  `setup-<run_id>-<run_attempt>.log` under `log_dir/_setup/`.
+- The console shows only minimal `[cluster-run] phase=... status=...` lines plus a
+  path-free `::error::` on failure. Because the runner echoes resolved step env values
+  into the log, the wrapper also registers `::add-mask::` for internal handoff values
+  (staging path, master runtime dir, queue reason, pod names) so those echoes render
+  as `***`.
+- Scheduling, step outputs, `GITHUB_ENV`/`GITHUB_OUTPUT` handoffs, dashboard task records
+  and exit codes are unchanged: the wrapper only redirects stdout/stderr and execs the
+  original script transparently when `log_dir` is empty. If private logging becomes
+  unavailable, the `cleanup` phase still runs (with a console warning) so cluster
+  resources are always removed; other phases fail closed.
+
+Because GitHub Actions prints non-secret action inputs in step headers, public-repository
+callers should source `log_dir` from a secret or emit `::add-mask::` before invoking the
+action so the path itself is not exposed.
 
 ### `rack_policy`
 

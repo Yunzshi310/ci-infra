@@ -137,6 +137,16 @@ inputs:
       execution-window logs are collected, printed and kept on NAS for every result.
     required: false
     default: 'never'
+  log_dir:
+    description: >-
+      Optional runner-local absolute directory outside GITHUB_WORKSPACE. When set, detailed step output
+      (setup, staging, scheduling, worker logs, cleanup, summary, dmesg) is redirected into per-job files
+      under <log_dir>/<job_name>/ and the workflow console only shows minimal [cluster-run] phase status
+      lines, so public repositories do not expose internal paths, node names or raw worker output.
+      Scheduling, step outputs, environment handoffs and exit codes are unchanged. Public-repository
+      callers should source this path from a secret or mask it so step headers do not print the value.
+    required: false
+    default: ''
 
 outputs:
   job_name:
@@ -169,58 +179,9 @@ runs:
   steps:
     - name: Setup kubectl
       shell: bash
-      run: |
-        echo "::group::Check kubectl and install if needed"
-        # Prefer /opt/bin/kubectl, preinstalled by the cluster and mounted via hostPath.
-        if [ -x /opt/bin/kubectl ]; then
-          export PATH="/opt/bin:$PATH"
-          echo "/opt/bin" >> "$GITHUB_PATH"
-          echo "✓ kubectl is available via hostPath: /opt/bin/kubectl"
-          kubectl version --client 2>/dev/null || true
-        elif command -v kubectl >/dev/null 2>&1; then
-          echo "✓ kubectl is already installed; skipping installation: $(command -v kubectl)"
-        else
-          echo "kubectl not found; downloading and installing"
-          stable_version="$(curl -L -s --connect-timeout 5 --max-time 15 https://dl.k8s.io/release/stable.txt 2>/dev/null || echo 'v1.31.0')"
-          official_url="https://dl.k8s.io/release/${stable_version}/bin/linux/amd64/kubectl"
-          echo "Downloading version ${stable_version} from ${official_url}"
-          download_ok=false
-          for attempt in 1 2 3; do
-            echo "Attempt #${attempt}..."
-            if curl --fail -L --connect-timeout 10 --max-time 120 --retry 2 -o /tmp/kubectl "${official_url}"; then
-              download_ok=true
-              break
-            fi
-            echo "Download failed; retrying in 5s..."
-            sleep 5
-          done
-          if [ "$download_ok" != "true" ]; then
-            echo "::error::kubectl download failed after 3 retries"
-            exit 1
-          fi
-          # Verify that the download is an ELF binary, not an HTML error page.
-          if ! file /tmp/kubectl | grep -q ELF; then
-            echo "::error::Downloaded file is not a valid ELF binary"
-            file /tmp/kubectl
-            head -c 200 /tmp/kubectl
-            exit 1
-          fi
-          chmod +x /tmp/kubectl
-          if install -m 0755 /tmp/kubectl /usr/local/bin/kubectl 2>/dev/null; then
-            echo "✓ Installed to /usr/local/bin/kubectl"
-          else
-            mkdir -p "$HOME/.local/bin"
-            mv /tmp/kubectl "$HOME/.local/bin/kubectl"
-            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-            export PATH="$HOME/.local/bin:$PATH"
-            echo "✓ /usr/local/bin is not writable; installed to $HOME/.local/bin/kubectl and added to GITHUB_PATH"
-          fi
-        fi
-        echo "--- kubectl version (client) ---"
-        kubectl version --client 2>&1 || true
-        echo "--- kubectl version (server) ---"
-        timeout --signal=KILL 10s kubectl version 2>&1 || echo "(server version unavailable)"
-        echo "::endgroup::"
+      env:
+        INPUT_LOG_DIR: ${{ inputs.log_dir }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/with-log-dir.sh" setup setup-${{ github.run_id }}-${{ github.run_attempt }}.log -- bash "$GITHUB_ACTION_PATH/scripts/setup-kubectl.sh"
 
     - name: Validate inputs and check PodGroup CRD
       shell: bash
@@ -281,60 +242,8 @@ runs:
       env:
         ARTIFACT_PATHS: ${{ inputs.artifact_paths }}
         JOB_NAME: ${{ steps.naming.outputs.job_name }}
-      run: |
-        echo "::group::Prepare source archive on NAS (tar)"
-        STAGE_TARBALL="/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/${JOB_NAME}/source.tar.gz"
-        echo "NAS staging tarball: $STAGE_TARBALL"
-        echo "Source directory:    $GITHUB_WORKSPACE"
-        # Ensure the NAS target directory exists and is writable.
-        if [ ! -d "/wl_nas/devops" ]; then
-          echo "[warn] NAS devops directory does not exist; attempting to create it..."
-          mkdir -p /wl_nas/devops && chmod 777 /wl_nas/devops
-        fi
-        mkdir -p "$(dirname "$STAGE_TARBALL")"
-        # Process artifact_paths: copy extra artifacts into the workspace to include in the archive.
-        if [ -n "${ARTIFACT_PATHS:-}" ]; then
-          echo "Processing additional artifact paths..."
-          while IFS= read -r _apath; do
-            # Skip empty and whitespace-only lines.
-            [ -z "$(printf '%s' "$_apath" | tr -d '[:space:]')" ] && continue
-            # Trim leading and trailing whitespace.
-            _apath="$(printf '%s' "$_apath" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-            # Resolve relative paths against GITHUB_WORKSPACE.
-            if [[ "$_apath" != /* ]]; then
-              _apath="$GITHUB_WORKSPACE/$_apath"
-            fi
-            if [ ! -e "$_apath" ]; then
-              echo "[warn] Artifact path does not exist; skipping: $_apath"
-              continue
-            fi
-            _basename="$(basename "$_apath")"
-            # Copy only if the basename is absent from the workspace.
-            if [ ! -e "$GITHUB_WORKSPACE/$_basename" ]; then
-              cp -a "$_apath" "$GITHUB_WORKSPACE/$_basename"
-              echo "Staged additional artifact: $_apath -> $_basename"
-            else
-              echo "Artifact is already present in the workspace: $_basename"
-            fi
-          done <<< "$ARTIFACT_PATHS"
-        fi
-        # Archive the local workspace first, then copy to NAS to avoid excessive NFS file operations and silly renames.
-        echo "GITHUB_WORKSPACE=$GITHUB_WORKSPACE"
-        echo "Top-level workspace contents:"
-        ls -la "$GITHUB_WORKSPACE/" | head -30 || true
-        echo "Workspace .github directory:"
-        ls -la "$GITHUB_WORKSPACE/.github/" 2>/dev/null | head -10 || echo "(.github directory does not exist)"
-        _local_tarball="/tmp/source-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.tar.gz"
-        tar czf "$_local_tarball" \
-          --exclude='*/.git/config' --exclude='*/.git/config.worktree' \
-          --exclude='*/.git/modules/*/config' --exclude='*/.git/modules/*/config.worktree' \
-          --exclude='*/.git/worktrees/*/config' --exclude='*/.git/worktrees/*/config.worktree' \
-          -C "$GITHUB_WORKSPACE" .
-        cp "$_local_tarball" "$STAGE_TARBALL"
-        rm -f "$_local_tarball"
-        echo "SOURCE_STAGE_DIR=$STAGE_TARBALL" >> "$GITHUB_ENV"
-        echo "✓ Source archived and staged on NAS: $STAGE_TARBALL ($(du -h "$STAGE_TARBALL" | cut -f1))"
-        echo "::endgroup::"
+        INPUT_LOG_DIR: ${{ inputs.log_dir }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/with-log-dir.sh" stage stage.log -- bash "$GITHUB_ACTION_PATH/scripts/stage-source.sh"
 
     - name: Wait for ${{ (contains(format(',{0},', inputs.node_selector), ',board-type=OAM-810E,') || contains(format(',{0},', inputs.node_selector), ',board-type=ZW-810E,')) && '810E' || contains(format(',{0},', inputs.node_selector), ',board-type=ZW-M890P,') && '890P' || 'PPU' }} pods to be scheduled
       id: submit
@@ -367,8 +276,9 @@ runs:
         MATRIX_JSON: ${{ toJSON(matrix) }}
         JOB_NAME: ${{ steps.naming.outputs.job_name }}
         INPUT_DMESG_POLICY: ${{ inputs.dmesg_policy }}
+        INPUT_LOG_DIR: ${{ inputs.log_dir }}
         USER_ENV_JSON: ${{ toJSON(env) }}
-      run: bash "$GITHUB_ACTION_PATH/scripts/submit.sh"
+      run: bash "$GITHUB_ACTION_PATH/scripts/with-log-dir.sh" submit submit.log -- bash "$GITHUB_ACTION_PATH/scripts/submit.sh"
 
     - name: Stream workload logs and wait for completion
       id: monitor
@@ -383,7 +293,8 @@ runs:
         INPUT_NAMESPACE: ${{ inputs.namespace }}
         INPUT_NNODES: ${{ inputs.nnodes }}
         INPUT_NPROC_PER_NODE: ${{ inputs.nproc_per_node }}
-      run: bash "$GITHUB_ACTION_PATH/scripts/monitor.sh"
+        INPUT_LOG_DIR: ${{ inputs.log_dir }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/with-log-dir.sh" monitor monitor.log -- bash "$GITHUB_ACTION_PATH/scripts/monitor.sh"
 
     - name: Cleanup resources
       id: cleanup
@@ -399,7 +310,8 @@ runs:
         INPUT_JOB_STATUS: ${{ steps.monitor.outputs.job_status || steps.submit.outputs.job_status }}
         INPUT_WORKFLOW_STATUS: ${{ job.status }}
         SOURCE_STAGE_DIR: ${{ env.SOURCE_STAGE_DIR }}
-      run: bash "$GITHUB_ACTION_PATH/scripts/cleanup.sh"
+        INPUT_LOG_DIR: ${{ inputs.log_dir }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/with-log-dir.sh" cleanup cleanup.log -- bash "$GITHUB_ACTION_PATH/scripts/cleanup.sh"
 
     - name: Print PPU usage summary
       if: always()
@@ -417,7 +329,8 @@ runs:
         OCCUPIED_PPU_CARD_HOURS: ${{ steps.monitor.outputs.occupied_ppu_card_hours || steps.submit.outputs.occupied_ppu_card_hours }}
         EXECUTION_PPU_CARD_HOURS: ${{ steps.monitor.outputs.execution_ppu_card_hours || steps.submit.outputs.execution_ppu_card_hours }}
         TASK_PODS: ${{ steps.monitor.outputs.task_pods || steps.submit.outputs.task_pods }}
-      run: bash "$GITHUB_ACTION_PATH/scripts/print-summary.sh"
+        INPUT_LOG_DIR: ${{ inputs.log_dir }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/with-log-dir.sh" summary summary.log -- bash "$GITHUB_ACTION_PATH/scripts/print-summary.sh"
 
     - name: Print dmesg logs
       if: always() && inputs.dmesg_policy != 'never'
@@ -426,7 +339,8 @@ runs:
         JOB_NAME: ${{ steps.naming.outputs.job_name }}
         GITHUB_RUN_ID: ${{ github.run_id }}
         GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
-      run: bash "$GITHUB_ACTION_PATH/scripts/print-dmesg.sh"
+        INPUT_LOG_DIR: ${{ inputs.log_dir }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/with-log-dir.sh" dmesg dmesg.log -- bash "$GITHUB_ACTION_PATH/scripts/print-dmesg.sh"
 
     - name: Report job failure
       if: always() && steps.monitor.outputs.job_status != 'succeeded'

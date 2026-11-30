@@ -843,3 +843,136 @@ jobs:
             test -f /workspace/source/restored-fixture/marker.txt
             grep -qx scheduler-action-checks /workspace/source/restored-fixture/marker.txt
             ppu-smi
+
+  log-dir-check:
+    name: Verify private log_dir on ${{ matrix.label }}
+    needs: checks
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: success
+            tail: sleep 5
+            expected_status: succeeded
+            expected_outcome: success
+          - label: command failure
+            tail: exit 7
+            expected_status: failed
+            expected_outcome: failure
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    steps:
+      - name: Fetch this revision
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Launch workload with private log_dir
+        id: private
+        continue-on-error: true
+        uses: $/cluster-run
+        with:
+          image: ${{ env.WORKER_IMAGE }}
+          namespace: ${{ env.TEST_NAMESPACE }}
+          nnodes: 0
+          nproc_per_node: 1
+          node_selector: board-type=ZW-M890P
+          dmesg_policy: always
+          timeout_minutes: 10
+          log_dir: ${{ runner.temp }}/cluster-run-private-logs
+          extra_env: CI_LOGDIR_MARKER=${{ github.run_id }}-${{ github.run_attempt }}
+          command: |
+            set -euo pipefail
+            p="private-worker"
+            printf '%s-output-%s\n' "$p" "$CI_LOGDIR_MARKER"
+            ppu-smi
+            ${{ matrix.tail }}
+
+      - name: Assert private logs and unchanged state
+        if: always() && steps.private.outputs.job_name != ''
+        shell: bash
+        env:
+          REPORTED_NAME: ${{ steps.private.outputs.job_name }}
+          REPORTED_STATUS: ${{ steps.private.outputs.job_status }}
+          REPORTED_OUTCOME: ${{ steps.private.outcome }}
+          REQUIRED_STATUS: ${{ matrix.expected_status }}
+          REQUIRED_OUTCOME: ${{ matrix.expected_outcome }}
+          LOG_DIR: ${{ runner.temp }}/cluster-run-private-logs
+          MARKER: private-worker-output-${{ github.run_id }}-${{ github.run_attempt }}
+          NAS_DEVOPS: /wl_nas/devops
+        run: |
+          set -euo pipefail
+          trap 'rc=$?; echo "assert: FAILED rc=$rc line=$LINENO"; ls -la "${job_dir:-}" 2>/dev/null || true; cat "${record:-}" 2>/dev/null || true; exit $rc' ERR
+          echo "assert: terminal state status=$REPORTED_STATUS outcome=$REPORTED_OUTCOME"
+          [ "$REPORTED_STATUS" = "$REQUIRED_STATUS" ]
+          [ "$REPORTED_OUTCOME" = "$REQUIRED_OUTCOME" ]
+          job_dir="$LOG_DIR/$REPORTED_NAME"
+          echo "assert: per-job phase logs"
+          for phase in stage submit monitor cleanup summary dmesg; do
+            test -s "$job_dir/$phase.log"
+          done
+          echo "assert: setup log"
+          ls "$LOG_DIR"/_setup/setup-*.log >/dev/null
+          echo "assert: worker output captured privately"
+          grep -q "$MARKER" "$job_dir/monitor.log"
+          echo "assert: staging path captured privately"
+          grep -q "$NAS_DEVOPS" "$job_dir/stage.log"
+          echo "assert: permissions"
+          log_mode="$(stat -c %a "$job_dir/monitor.log")"
+          dir_mode="$(stat -c %a "$job_dir")"
+          [ "${log_mode: -3}" = 600 ]
+          [ "${dir_mode: -3}" = 700 ]
+          echo "assert: pods cleaned"
+          pods="$(kubectl get pods -n "$TEST_NAMESPACE" -l "ppu-job=$REPORTED_NAME" -o name)"
+          test -z "$pods"
+          echo "assert: dashboard terminal record"
+          record="$NAS_DEVOPS/ppu-dashboard/tasks/$REPORTED_NAME.json"
+          test -s "$record"
+          jq -e --arg s "$REQUIRED_STATUS" '.status == $s' "$record"
+          echo "assert: all checks passed"
+
+  log-dir-console-audit:
+    name: Audit private workload console output
+    needs: log-dir-check
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Require phase-only console for private jobs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          MARKER: private-worker-output-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          jobs_json="$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100")"
+          for label in success "command failure"; do
+            job_id="$(jq -r --arg name "Verify private log_dir on $label" '.jobs[] | select(.name == $name) | .id' <<< "$jobs_json")"
+            [ -n "$job_id" ]
+            log="$RUNNER_TEMP/private-console-$job_id.log"
+            gh api --allow-escape-sequences "repos/$REPO/actions/jobs/$job_id/logs" > "$log"
+            # Audit only the action's runtime output: runner header echoes (workflow
+            # env, step with/env blocks) are present in every job and are not action output.
+            runtime="$RUNNER_TEMP/private-runtime-$job_id.log"
+            awk '/\[cluster-run\] phase=setup/{f=1} /##\[group\]Run set -euo pipefail/{f=0} f' "$log" > "$runtime"
+            grep -q '\[cluster-run\] phase=monitor' "$runtime"
+            if grep -q "$MARKER" "$runtime"; then
+              echo "::error::worker output leaked into the console of job $job_id"
+              exit 1
+            fi
+            if grep -Eq '[:= ]/wl_nas/devops' "$runtime"; then
+              echo "::error::internal NAS path leaked into the console of job $job_id"
+              exit 1
+            fi
+            if grep -q -- '-worker-0' "$runtime"; then
+              echo "::error::worker pod name leaked into the console of job $job_id"
+              exit 1
+            fi
+          done
