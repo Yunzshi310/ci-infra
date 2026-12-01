@@ -34,6 +34,25 @@ NOT_READY_SINCE=()
 
 set_output() {
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    # In log_dir mode fd 3 is the unredirected console: mask internal handoff
+    # values BEFORE they are written so a SIGKILL before the wrapper post-run
+    # hook cannot leave later step env echoes unmasked.
+    if [ -n "${INPUT_LOG_DIR:-}" ]; then
+      case "$1" in
+        master_runtime_dir|task_racks|task_pods|pod_queue|queue_reason)
+          case "$2" in
+            ''|*[!0-9.]*)
+              # Workflow commands decode %0A/%0D/%25; escape so the registered
+              # mask matches the literal value that later headers echo.
+              _mask="${2//%/%25}"
+              _mask="${_mask//$'\r'/%0D}"
+              _mask="${_mask//$'\n'/%0A}"
+              { printf '::add-mask::%s\n' "$_mask" >&3; } 2>/dev/null || true
+              ;;
+          esac
+          ;;
+      esac
+    fi
     echo "$1=$2" >> "$GITHUB_OUTPUT"
   else
     echo "[output] $1=$2"

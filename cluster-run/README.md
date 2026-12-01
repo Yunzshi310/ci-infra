@@ -146,12 +146,23 @@ with `0700` permissions and each log file with `0600`, while the caller's origin
   `setup-<run_id>-<run_attempt>.log` under `log_dir/_setup/`.
 - The console shows only minimal `[cluster-run] phase=... status=...` lines plus a
   path-free `::error::` on failure. Because the runner echoes resolved step env values
-  into the log, the wrapper also registers `::add-mask::` for internal handoff values
-  (staging path, master runtime dir, queue reason, pod names) so those echoes render
-  as `***`.
+  into the log, internal handoff values (staging path, master runtime dir, queue reason,
+  pod names, racks) are registered as `::add-mask::` so those echoes render as `***`.
+  Masks are emitted through an unredirected console channel *before* the values are
+  written to `GITHUB_ENV`/`GITHUB_OUTPUT`, so a cancellation `SIGKILL` cannot leave a
+  later step header unmasked; the wrapper also re-masks after each step as a safety net.
+  The runner name is masked during setup, and `cleanup` clears `SOURCE_STAGE_DIR` from
+  the outer environment so later caller steps do not inherit the internal staging path.
+- Before worker pods are deleted, `report-job.sh` writes best-effort `0600` snapshots
+  `pod-status-worker-<i>.json` (and `pod-status.json` for `worker-0`) under
+  `${log_dir}/${job_name}/`, reusing the pod query it already performs. These capture the
+  Kubelet-resolved `status.containerStatuses[].imageID` digest and container state for
+  provenance checks and OOM/eviction triage; they never block reporting or cleanup.
 - Scheduling, step outputs, `GITHUB_ENV`/`GITHUB_OUTPUT` handoffs, dashboard task records
   and exit codes are unchanged: the wrapper only redirects stdout/stderr and execs the
-  original script transparently when `log_dir` is empty. If private logging becomes
+  original script transparently when `log_dir` is empty. The setup phase always writes
+  under `log_dir/_setup/` and other phases require a safe `JOB_NAME` token, so an inherited
+  outer `JOB_NAME` cannot escape the log directory. If private logging becomes
   unavailable, the `cleanup` phase still runs (with a console warning) so cluster
   resources are always removed; other phases fail closed.
 

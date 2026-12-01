@@ -6,6 +6,9 @@ set -euo pipefail
 # console only shows minimal phase status lines. State channels (GITHUB_ENV,
 # GITHUB_OUTPUT, GITHUB_PATH, exit codes) are left untouched, and with an
 # empty log_dir the target command execs transparently.
+#
+# fd 3 stays bound to the unredirected console: wrapped scripts emit
+# ::add-mask:: through it BEFORE writing internal handoff values.
 
 if [ "$#" -lt 4 ] || [ "${3:-}" != "--" ]; then
   echo "::error::Usage: with-log-dir.sh <phase> <logfile> -- <cmd...>" >&2
@@ -23,12 +26,13 @@ if [ -z "${INPUT_LOG_DIR:-}" ]; then
 fi
 
 _orig_umask="$(umask)"
+job_dir=""
 
 # Validate the caller-provided directory and open the private log on fd 4.
 # Returns 1 (with a path-free ::error::) instead of exiting so the cleanup
 # phase can fall back to running the wrapped script without private logging.
 setup_log() {
-  local dir="${INPUT_LOG_DIR}" _cur="" _seg _w _phys_ws
+  local dir="${INPUT_LOG_DIR}" _cur="" _seg _w _phys_ws _job_name
   local -a _segs=()
   case "$dir" in
     /*) ;;
@@ -71,7 +75,20 @@ setup_log() {
     fi
   done
 
-  local job_dir="${dir}/${JOB_NAME:-_setup}"
+  # The setup phase runs before job naming and must never inherit an outer
+  # JOB_NAME (which could contain traversal segments). When naming was skipped
+  # (early failure), always-run phases fall back to _setup/ as well; unsafe
+  # nonempty names are rejected so the per-job directory cannot escape log_dir.
+  _job_name="${JOB_NAME:-}"
+  if [ "$phase" = setup ] || [ -z "$_job_name" ]; then
+    job_dir="${dir}/_setup"
+  else
+    case "$_job_name" in
+      .|..) echo "::error::Invalid JOB_NAME for private logging"; return 1 ;;
+      *[!A-Za-z0-9._-]*) echo "::error::Invalid JOB_NAME for private logging"; return 1 ;;
+    esac
+    job_dir="${dir}/${_job_name}"
+  fi
   umask 077
   if ! mkdir -p -- "$job_dir" 2>/dev/null; then
     umask "$_orig_umask"
@@ -116,11 +133,28 @@ if ! setup_log; then
   fi
 fi
 
+# Unredirected console channel for pre-write masks.
+exec 3>&1
+
+# The runner name is a default runner env var (not echoed in step env headers);
+# mask it before the job-naming step receives it as PPU_RUNNER_NAME.
+if [ "$phase" = setup ] && [ -n "${RUNNER_NAME:-}" ]; then
+  printf '::add-mask::%s\n' "$RUNNER_NAME"
+fi
+
 # The runner signals the whole process group on cancellation. Keep the wrapper
 # alive until the foreground child finishes its own handler so the next step
 # (cleanup) never races an unfinished submit/monitor; the child receives the
 # group signal directly and keeps its default dispositions.
 trap ':' TERM INT
+
+# Later caller steps must not inherit the internal staging path in their env.
+# Write the reset before the cleanup child starts so a force-kill during
+# resource deletion still leaves it in place; the child's own environment is
+# unaffected by GITHUB_ENV writes.
+if [ "$phase" = cleanup ] && [ -n "${GITHUB_ENV:-}" ]; then
+  echo "SOURCE_STAGE_DIR=" >> "$GITHUB_ENV" 2>/dev/null || true
+fi
 
 printf '[cluster-run] phase=%s status=started\n' "$phase"
 set +e
@@ -130,18 +164,26 @@ set -e
 exec 4>&-
 
 # The runner echoes resolved step env values into the console log, so redirecting
-# stdout alone cannot hide internal handoffs. Mask them (log_dir mode only) once
-# the producing step finishes; later step env echoes then render as ***.
+# stdout alone cannot hide internal handoffs. Wrapped scripts already mask values
+# through fd 3 before writing them; this post-run pass is a second safety net for
+# the producing step's own and later step env echoes.
 _mask_internal_values() {
   local file="$1" key val
   [ -n "$file" ] && [ -f "$file" ] || return 0
   while IFS='=' read -r key val; do
     case "$key" in
-      SOURCE_STAGE_DIR|master_runtime_dir|queue_reason|task_pods|pod_queue)
+      SOURCE_STAGE_DIR|master_runtime_dir|queue_reason|task_pods|task_racks|pod_queue)
         # Never mask bare numbers: a mask of "0" would redact every digit in
         # all subsequent console output.
         case "$val" in
-          ''|*[!0-9.]*) [ -n "$val" ] && printf '::add-mask::%s\n' "$val" ;;
+          ''|*[!0-9.]*)
+            if [ -n "$val" ]; then
+              _mask="${val//%/%25}"
+              _mask="${_mask//$'\r'/%0D}"
+              _mask="${_mask//$'\n'/%0A}"
+              printf '::add-mask::%s\n' "$_mask"
+            fi
+            ;;
         esac
         ;;
     esac

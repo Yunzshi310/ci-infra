@@ -894,6 +894,199 @@ class StagingTests(unittest.TestCase):
         self.assertIn("::error::", result.stdout)
         self.assertNotIn(str(log_dir), result.stdout + result.stderr)
 
+    def test_log_dir_setup_pins_setup_dir_and_validates_job_name(self):
+        resolved_root = self.root.resolve()
+        log_dir = resolved_root / "pin-logs"
+        env = dict(self.env, INPUT_LOG_DIR=str(log_dir), JOB_NAME="../evil")
+        result = subprocess.run(self.wrapper("setup", "setup.log", "echo ok"),
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((log_dir / "_setup" / "setup.log").is_file())
+        self.assertFalse((resolved_root / "evil").exists())
+        for bad in ("../evil", "bad/name", "..", "."):
+            with self.subTest(job_name=bad):
+                result = subprocess.run(self.wrapper("submit", "submit.log", "echo ok"),
+                                        env=dict(env, JOB_NAME=bad), text=True, capture_output=True, timeout=15)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("::error::", result.stdout)
+        # When naming was skipped, always-run phases fall back to _setup/.
+        for phase in ("cleanup", "summary", "dmesg"):
+            result = subprocess.run(self.wrapper(phase, f"{phase}.log", "echo ok"),
+                                    env=dict(env, JOB_NAME=""), text=True, capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue((log_dir / "_setup" / f"{phase}.log").is_file())
+
+    def test_log_dir_pre_write_mask_survives_sigkill(self):
+        log_dir = self.root.resolve() / "kill-logs"
+        out_file = self.root / "kill-out"
+        env = dict(self.env, INPUT_LOG_DIR=str(log_dir), GITHUB_OUTPUT=str(out_file))
+        cmd = ("printf '::add-mask::secret-runtime-path\\n' >&3; "
+               "echo 'master_runtime_dir=secret-runtime-path' >> \"$GITHUB_OUTPUT\"; "
+               "kill -9 $$")
+        result = subprocess.run(self.wrapper("submit", "submit.log", cmd),
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 137)
+        self.assertIn("::add-mask::secret-runtime-path", result.stdout)
+        self.assertIn("master_runtime_dir=secret-runtime-path", out_file.read_text())
+
+    def test_stage_source_masks_before_env_write(self):
+        resolved_root = self.root.resolve()
+        (self.workspace / "tracked.txt").write_text("mask fixture\n")
+        script = (ACTION / "scripts" / "stage-source.sh").read_text()
+        script = script.replace("/wl_nas/devops", str(self.nas)).replace("/tmp/source-", str(self.root / "source-"))
+        script_path = self.root / "stage-mask.sh"
+        script_path.write_text(script)
+        capture = self.root / "mask-capture"
+        env = dict(self.env, INPUT_LOG_DIR=str(resolved_root / "mask-logs"),
+                   GITHUB_ENV=str(self.root / "outer-env"))
+        result = subprocess.run([self.bash, "-c", f'exec 3>"{capture}"; exec {shlex.quote(self.bash)} "{script_path}"'],
+                                env=env, text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        tarball = str(self.staged())
+        self.assertIn(f"::add-mask::{tarball}", capture.read_text())
+        self.assertIn(f"SOURCE_STAGE_DIR={tarball}", (self.root / "outer-env").read_text())
+        # Without log_dir the script must not emit masks (zero impact).
+        capture.write_text("")
+        result = subprocess.run([self.bash, "-c", f'exec 3>"{capture}"; exec {shlex.quote(self.bash)} "{script_path}"'],
+                                env=dict(env, INPUT_LOG_DIR=""), text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(capture.read_text(), "")
+
+    def test_set_output_masks_sensitive_keys_only_in_log_dir_mode(self):
+        import re
+        capture = self.root / "so-capture"
+        out_file = self.root / "so-out"
+        for script in ("submit.sh", "monitor.sh", "report-job.sh"):
+            text = (ACTION / "scripts" / script).read_text()
+            func = re.search(r"set_output\(\) \{.*?\n\}", text, re.DOTALL).group(0)
+            calls = (f'{func}\n'
+                     'set_output task_racks \'["rack-a"]\'\n'
+                     'set_output task_pods fixture-job-worker-0\n'
+                     'set_output duration_seconds 0.0000\n'
+                     'set_output queue_reason ""\n')
+            script_path = self.root / "so-test.sh"
+            script_path.write_text(calls)
+            for log_dir_value, expect_mask in ((str(self.root / "so-logs"), True), ("", False)):
+                capture.write_text("")
+                env = dict(self.env, INPUT_LOG_DIR=log_dir_value, GITHUB_OUTPUT=str(out_file))
+                result = subprocess.run([self.bash, "-c", f'exec 3>"{capture}"; exec {shlex.quote(self.bash)} "{script_path}"'],
+                                        env=env, text=True, capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                captured = capture.read_text()
+                if expect_mask:
+                    self.assertIn('::add-mask::["rack-a"]', captured)
+                    self.assertIn("::add-mask::fixture-job-worker-0", captured)
+                else:
+                    self.assertEqual(captured, "")
+                self.assertNotIn("::add-mask::0.0000", captured)
+
+    def test_setup_masks_runner_name(self):
+        log_dir = self.root.resolve() / "rn-logs"
+        env = dict(self.env, INPUT_LOG_DIR=str(log_dir), RUNNER_NAME="ppu-runner-internal-01")
+        result = subprocess.run(self.wrapper("setup", "setup.log", "echo ok"),
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("::add-mask::ppu-runner-internal-01", result.stdout)
+
+    def test_report_job_writes_pod_snapshots(self):
+        resolved_root = self.root.resolve()
+        log_dir = resolved_root / "snap-logs"
+        pods_doc = {"items": [
+            {"metadata": {"name": f"fixture-job-worker-{i}", "creationTimestamp": "2026-11-30T00:00:00Z"},
+             "status": {"conditions": [{"type": "PodScheduled", "status": "True",
+                                        "lastTransitionTime": "2026-11-30T00:00:01Z"}],
+                        "containerStatuses": [{"name": "worker",
+                                               "imageID": f"docker-pullable://example.invalid/img@sha256:{i:064d}",
+                                               "state": {"terminated": {"startedAt": "2026-11-30T00:00:02Z",
+                                                                        "finishedAt": "2026-11-30T00:00:10Z",
+                                                                        "exitCode": 0}}}]}}
+            for i in range(2)]}
+        pods_file = self.root / "pods.json"
+        pods_file.write_text(json.dumps(pods_doc))
+        kubectl = self.bin / "kubectl"
+        kubectl.write_text('#!/usr/bin/env bash\n'
+                           'if [ "$1" = get ] && [ "$2" = pods ]; then cat "$PODS_JSON_FILE"; exit 0; fi\n'
+                           'if [ "$1" = get ] && [ "$2" = events ]; then echo \'{"items":[]}\'; exit 0; fi\n'
+                           'exit 1\n')
+        kubectl.chmod(0o755)
+        self.fake("timeout")
+        out_file = self.root / "snap-out"
+        # Stale prior-invocation snapshot and a symlinked target must not survive.
+        stale_dir = log_dir / "fixture-job"
+        stale_dir.mkdir(parents=True)
+        (stale_dir / "pod-status-worker-5.json").write_text('{"stale":true}')
+        outside = self.root / "outside-target.json"
+        outside.write_text('{"outside":true}')
+        (stale_dir / "pod-status-worker-0.json").symlink_to(outside)
+        env = dict(self.env, INPUT_LOG_DIR=str(log_dir), PODS_JSON_FILE=str(pods_file),
+                   GITHUB_OUTPUT=str(out_file), JOB_START_TIME="1764460800", JOB_STATUS="succeeded",
+                   INPUT_NAMESPACE="ppu-sched", INPUT_NPROC_PER_NODE="1")
+        result = subprocess.run([self.bash, str(ACTION / "scripts" / "report-job.sh")],
+                                env=env, text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        snap_dir = log_dir / "fixture-job"
+        for name in ("pod-status-worker-0.json", "pod-status-worker-1.json", "pod-status.json"):
+            path = snap_dir / name
+            self.assertTrue(path.is_file(), name)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads((snap_dir / "pod-status.json").read_text())["metadata"]["name"],
+                         "fixture-job-worker-0")
+        self.assertIn("imageID", (snap_dir / "pod-status-worker-1.json").read_text())
+        self.assertIn("task_pods=fixture-job-worker-0,fixture-job-worker-1", out_file.read_text())
+        self.assertFalse((stale_dir / "pod-status-worker-5.json").exists())
+        self.assertFalse((stale_dir / "pod-status-worker-0.json").is_symlink())
+        self.assertEqual(outside.read_text(), '{"outside":true}')
+        # Empty snapshot (workers never submitted) must not fail or write files.
+        env = dict(env, WORKERS_SUBMITTED="false", INPUT_LOG_DIR=str(resolved_root / "snap-empty"))
+        result = subprocess.run([self.bash, str(ACTION / "scripts" / "report-job.sh")],
+                                env=env, text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((resolved_root / "snap-empty" / "fixture-job" / "pod-status.json").exists())
+
+    def test_cleanup_clears_source_stage_dir_env(self):
+        log_dir = self.root.resolve() / "clr-logs"
+        env_file = self.root / "clr-env"
+        env_file.write_text("SOURCE_STAGE_DIR=/wl_nas/devops/x/source.tar.gz\n")
+        env = dict(self.env, INPUT_LOG_DIR=str(log_dir), GITHUB_ENV=str(env_file))
+        result = subprocess.run(self.wrapper("cleanup", "cleanup.log", "echo ok"),
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(env_file.read_text().endswith("SOURCE_STAGE_DIR=\n"))
+
+    def test_log_dir_empty_handoff_value_preserves_child_rc(self):
+        log_dir = self.root.resolve() / "empty-logs"
+        out_file = self.root / "empty-out"
+        env = dict(self.env, INPUT_LOG_DIR=str(log_dir), GITHUB_OUTPUT=str(out_file))
+        cmd = "echo 'task_racks=' >> \"$GITHUB_OUTPUT\"; exit 3"
+        result = subprocess.run(self.wrapper("submit", "submit.log", cmd),
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("::error::[cluster-run] phase=submit status=failed rc=3", result.stdout)
+
+    def test_log_dir_mask_escapes_workflow_command_encoding(self):
+        capture = self.root / "esc-capture"
+        out_file = self.root / "esc-out"
+        text = (ACTION / "scripts" / "report-job.sh").read_text()
+        import re
+        func = re.search(r"set_output\(\) \{.*?\n\}", text, re.DOTALL).group(0)
+        script_path = self.root / "esc-test.sh"
+        script_path.write_text(func + '\nset_output queue_reason "bad%0Avalue"\n')
+        env = dict(self.env, INPUT_LOG_DIR=str(self.root / "esc-logs"), GITHUB_OUTPUT=str(out_file))
+        result = subprocess.run([self.bash, "-c", f'exec 3>"{capture}"; exec {shlex.quote(self.bash)} "{script_path}"'],
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("::add-mask::bad%250Avalue", capture.read_text())
+
+    def test_cleanup_env_reset_survives_child_sigkill(self):
+        log_dir = self.root.resolve() / "killclr-logs"
+        env_file = self.root / "killclr-env"
+        env_file.write_text("SOURCE_STAGE_DIR=/wl_nas/devops/x/source.tar.gz\n")
+        env = dict(self.env, INPUT_LOG_DIR=str(log_dir), GITHUB_ENV=str(env_file))
+        result = subprocess.run(self.wrapper("cleanup", "cleanup.log", "kill -9 $$"),
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 137)
+        self.assertTrue(env_file.read_text().endswith("SOURCE_STAGE_DIR=\n"))
+
     def test_yaml_inline_bash_syntax(self):
         scripts = [step["run"] for step in self.action["runs"]["steps"] if "run" in step]
         scripts += [step["run"] for job in self.workflow["jobs"].values()

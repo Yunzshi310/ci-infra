@@ -924,6 +924,15 @@ jobs:
           dir_mode="$(stat -c %a "$job_dir")"
           [ "${log_mode: -3}" = 600 ]
           [ "${dir_mode: -3}" = 700 ]
+          echo "assert: pre-deletion pod snapshots"
+          test -s "$job_dir/pod-status.json"
+          test -s "$job_dir/pod-status-worker-0.json"
+          snap_mode="$(stat -c %a "$job_dir/pod-status.json")"
+          [ "${snap_mode: -3}" = 600 ]
+          jq -e --arg n "$REPORTED_NAME" '.metadata.name == ($n + "-worker-0")' "$job_dir/pod-status.json"
+          jq -e '.status.containerStatuses[0].imageID != null' "$job_dir/pod-status.json"
+          echo "assert: staging env cleared"
+          [ -z "${SOURCE_STAGE_DIR:-}" ]
           echo "assert: pods cleaned"
           pods="$(kubectl get pods -n "$TEST_NAMESPACE" -l "ppu-job=$REPORTED_NAME" -o name)"
           test -z "$pods"
@@ -975,4 +984,10 @@ jobs:
               echo "::error::worker pod name leaked into the console of job $job_id"
               exit 1
             fi
+            runner_name="$(jq -r --arg name "Verify private log_dir on $label" '.jobs[] | select(.name == $name) | .runner_name // empty' <<< "$jobs_json")"
+            if [ -n "$runner_name" ] && grep -qF "$runner_name" "$runtime"; then
+              echo "::error::runner name leaked into the console of job $job_id"
+              exit 1
+            fi
+            grep -q 'PPU_RUNNER_NAME: \*\*\*' "$runtime"
           done
