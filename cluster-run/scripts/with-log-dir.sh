@@ -148,6 +148,53 @@ fi
 # group signal directly and keeps its default dispositions.
 trap ':' TERM INT
 
+# The k8s runner hook executes steps over pods/exec, and kubelet closes idle
+# streaming connections after streamingConnectionIdleTimeout (default 4h).
+# With stdout/stderr redirected, submit/monitor would otherwise go silent and
+# be force-closed mid-run (falsely reported as success). A single-process
+# keepalive writes a path-free line to the unredirected console fd every
+# interval so the exec stream never idles. No child sleep process: kill+wait
+# reaps it before fd 3 closes, and a reparented keepalive exits on its own.
+keepalive_pid=""
+if [ "$phase" = submit ] || [ "$phase" = monitor ]; then
+  if command -v python3 >/dev/null 2>&1; then
+    _ka_interval="${CLUSTER_RUN_KEEPALIVE_SECONDS:-600}"
+    [[ "$_ka_interval" =~ ^[1-9][0-9]*$ ]] || _ka_interval=600
+    python3 -I -B -c '
+import os, sys, time
+interval = int(sys.argv[1])
+phase = sys.argv[2]
+parent = int(sys.argv[3])
+tick = min(interval, 5)
+elapsed = 0
+waited = 0
+while True:
+    # Explicit parent pid (not getppid) avoids recording a reaper if the
+    # wrapper dies during startup; short ticks bound orphan pipe holding once
+    # the runner reaps the wrapper (a zombie still answers signal 0).
+    try:
+        os.kill(parent, 0)
+    except ProcessLookupError:
+        break
+    except PermissionError:
+        pass
+    time.sleep(tick)
+    waited += tick
+    if waited < interval:
+        continue
+    waited = 0
+    elapsed += interval
+    try:
+        os.write(3, ("[cluster-run] phase=%s status=running elapsed_s=%d\n" % (phase, elapsed)).encode())
+    except OSError:
+        break
+' "$_ka_interval" "$phase" "$$" &
+    keepalive_pid=$!
+  else
+    printf '::warning::[cluster-run] python3 unavailable; console keepalive disabled\n'
+  fi
+fi
+
 # Later caller steps must not inherit the internal staging path in their env.
 # Write the reset before the cleanup child starts so a force-kill during
 # resource deletion still leaves it in place; the child's own environment is
@@ -162,6 +209,10 @@ set +e
 rc=$?
 set -e
 exec 4>&-
+if [ -n "$keepalive_pid" ]; then
+  kill "$keepalive_pid" 2>/dev/null || true
+  wait "$keepalive_pid" 2>/dev/null || true
+fi
 
 # The runner echoes resolved step env values into the console log, so redirecting
 # stdout alone cannot hide internal handoffs. Wrapped scripts already mask values

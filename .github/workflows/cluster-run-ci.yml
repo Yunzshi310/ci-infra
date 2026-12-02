@@ -853,7 +853,7 @@ jobs:
       matrix:
         include:
           - label: success
-            tail: sleep 5
+            tail: sleep 45
             expected_status: succeeded
             expected_outcome: success
           - label: command failure
@@ -873,6 +873,8 @@ jobs:
         id: private
         continue-on-error: true
         uses: $/cluster-run
+        env:
+          CLUSTER_RUN_KEEPALIVE_SECONDS: "2"
         with:
           image: ${{ env.WORKER_IMAGE }}
           namespace: ${{ env.TEST_NAMESPACE }}
@@ -990,4 +992,7 @@ jobs:
               exit 1
             fi
             grep -q 'PPU_RUNNER_NAME: \*\*\*' "$runtime"
+            if [ "$label" = success ]; then
+              grep -q '\[cluster-run\] phase=monitor status=running elapsed_s=' "$runtime"
+            fi
           done

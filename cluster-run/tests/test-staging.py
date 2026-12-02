@@ -916,6 +916,60 @@ class StagingTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertTrue((log_dir / "_setup" / f"{phase}.log").is_file())
 
+    def test_log_dir_keepalive_writes_unredirected_console(self):
+        log_dir = self.root.resolve() / "ka-logs"
+        env = dict(self.env, INPUT_LOG_DIR=str(log_dir), CLUSTER_RUN_KEEPALIVE_SECONDS="1")
+        result = subprocess.run(self.wrapper("monitor", "monitor.log", "echo private-line; sleep 2.3"),
+                                env=env, text=True, capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("[cluster-run] phase=monitor status=running elapsed_s=1", result.stdout)
+        self.assertNotIn("private-line", result.stdout + result.stderr)
+        self.assertIn("private-line", (log_dir / "fixture-job" / "monitor.log").read_text())
+
+    def test_log_dir_keepalive_skipped_without_python3(self):
+        log_dir = self.root.resolve() / "ka-nopy-logs"
+        no_py = self.root / "ka-nopy-bin"
+        no_py.mkdir()
+        for tool in ("mkdir", "chmod", "rm", "mv", "sleep", "bash"):
+            found = shutil.which(tool)
+            if found:
+                (no_py / tool).symlink_to(found)
+        env = dict(self.env, INPUT_LOG_DIR=str(log_dir), CLUSTER_RUN_KEEPALIVE_SECONDS="1",
+                   PATH=str(no_py))
+        result = subprocess.run(self.wrapper("monitor", "monitor.log", "echo ok; sleep 1.2"),
+                                env=env, text=True, capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("console keepalive disabled", result.stdout)
+        self.assertNotIn("status=running", result.stdout)
+
+    def test_log_dir_keepalive_only_for_submit_and_monitor(self):
+        log_dir = self.root.resolve() / "ka-phase-logs"
+        env = dict(self.env, INPUT_LOG_DIR=str(log_dir), CLUSTER_RUN_KEEPALIVE_SECONDS="1")
+        result = subprocess.run(self.wrapper("cleanup", "cleanup.log", "echo ok; sleep 1.5"),
+                                env=env, text=True, capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("status=running", result.stdout)
+        # Invalid interval falls back to the default without failing.
+        result = subprocess.run(self.wrapper("monitor", "monitor.log", "echo ok"),
+                                env=dict(env, CLUSTER_RUN_KEEPALIVE_SECONDS="abc"),
+                                text=True, capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_log_dir_keepalive_exits_promptly_when_wrapper_killed(self):
+        log_dir = self.root.resolve() / "ka-orphan-logs"
+        env = dict(self.env, INPUT_LOG_DIR=str(log_dir), CLUSTER_RUN_KEEPALIVE_SECONDS="600")
+        proc = subprocess.Popen(self.wrapper("monitor", "monitor.log", "sleep 3"),
+                                env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not (log_dir / "fixture-job" / "monitor.log").exists():
+            time.sleep(0.05)
+        os.kill(proc.pid, signal.SIGKILL)
+        # Reap the wrapper like the runner does; the keepalive's liveness probe
+        # then fails and it must release the console pipe within a short tick.
+        proc.wait(timeout=5)
+        out, err = proc.communicate(timeout=12)
+        self.assertNotIn("status=running", out)
+
     def test_log_dir_pre_write_mask_survives_sigkill(self):
         log_dir = self.root.resolve() / "kill-logs"
         out_file = self.root / "kill-out"

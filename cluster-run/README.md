@@ -158,6 +158,14 @@ with `0700` permissions and each log file with `0600`, while the caller's origin
   `${log_dir}/${job_name}/`, reusing the pod query it already performs. These capture the
   Kubelet-resolved `status.containerStatuses[].imageID` digest and container state for
   provenance checks and OOM/eviction triage; they never block reporting or cleanup.
+- During `submit` and `monitor`, a single-process keepalive writes
+  `[cluster-run] phase=<phase> status=running elapsed_s=...` to the unredirected console
+  every `CLUSTER_RUN_KEEPALIVE_SECONDS` (default `600`). This keeps the runner's
+  `pods/exec` stream from idling: kubelet closes idle streaming connections after
+  `streamingConnectionIdleTimeout` (default 4h), which would otherwise force-close a
+  silent redirected step mid-run and falsely report it as successful. The keepalive
+  requires `python3` (a console warning is emitted and the run continues without it if
+  absent) and is reaped before the console channel closes.
 - Scheduling, step outputs, `GITHUB_ENV`/`GITHUB_OUTPUT` handoffs, dashboard task records
   and exit codes are unchanged: the wrapper only redirects stdout/stderr and execs the
   original script transparently when `log_dir` is empty. The setup phase always writes
