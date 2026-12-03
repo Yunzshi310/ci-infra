@@ -643,22 +643,68 @@ if [ -n "$DNS_POLICY" ]; then
   _append_pod_option "dnsPolicy: ${DNS_POLICY}"
 fi
 
-_validate_abs_mount_path() {
-  local _label=$1 _path=$2
-  if [[ ! "$_path" =~ ^/[A-Za-z0-9._/@+-]+(/[A-Za-z0-9._/@+-]+)*$ ]] || [[ "$_path" =~ (^|/)\.\.(/|$) ]] || [[ "$_path" == *"//"* ]]; then
-    log_error "${_label}: invalid absolute path '${_path}'"
+_canonicalize_abs_mount_path() {
+  local _label=$1 _raw=$2
+  local _path_re='^/[A-Za-z0-9._/@+= -]+$'
+  if [ -z "$_raw" ] || [[ "$_raw" =~ [[:cntrl:]] ]] || [[ ! "$_raw" =~ $_path_re ]]; then
+    log_error "${_label}: invalid absolute path '${_raw}'"
     exit 1
   fi
+  local _old_ifs="$IFS"
+  local _segs=()
+  local _out=()
+  local _seg
+  IFS='/' read -ra _segs <<< "$_raw"
+  IFS="$_old_ifs"
+  for _seg in "${_segs[@]+"${_segs[@]}"}"; do
+    case "$_seg" in
+      ""|".") continue ;;
+      "..")
+        log_error "${_label}: invalid absolute path '${_raw}'"
+        exit 1
+        ;;
+      *) _out+=("$_seg") ;;
+    esac
+  done
+  if [ "${#_out[@]}" -eq 0 ]; then
+    log_error "${_label}: root mount path '/' is not allowed"
+    exit 1
+  fi
+  local _joined=""
+  for _seg in "${_out[@]}"; do
+    _joined+="/${_seg}"
+  done
+  printf '%s' "$_joined"
 }
 
-_normalize_abs_mount_path() {
-  local _label=$1 _path=$2
-  while [ "$_path" != "/" ] && [ "$_path" != "${_path%/}" ]; do
-    _path="${_path%/}"
-  done
-  _validate_abs_mount_path "$_label" "$_path"
-  printf '%s' "$_path"
+_paths_overlap() {
+  local _a=$1 _b=$2
+  [ "$_a" = "$_b" ] || [ "$_a" = "/" ] || [ "$_b" = "/" ] || [[ "$_a" == "$_b"/* ]] || [[ "$_b" == "$_a"/* ]]
 }
+
+_canon_source_mount=""
+_stage_tarball_dir=""
+if [ -n "$SOURCE_STAGE_DIR" ]; then
+  _src_path_re='^/[A-Za-z0-9._/@+= -]+$'
+  if [ -n "$SOURCE_MOUNT_PATH" ] && [[ ! "$SOURCE_MOUNT_PATH" =~ [[:cntrl:]] ]] \
+     && [[ "$SOURCE_MOUNT_PATH" =~ $_src_path_re ]] && [[ ! "$SOURCE_MOUNT_PATH" =~ (^|/)\.\.(/|$) ]]; then
+    _canon_source_mount=$(_canonicalize_abs_mount_path "source_dir" "$SOURCE_MOUNT_PATH")
+  fi
+  if [ "$DEFAULT_NAS_MOUNTS" != "none" ]; then
+    if [[ "$SOURCE_STAGE_DIR" == /wl_nas/* ]]; then
+      _stage_tarball_dir=$(_canonicalize_abs_mount_path "SOURCE_STAGE_DIR parent" "$(dirname "/mnt/wl_nas/${SOURCE_STAGE_DIR#/wl_nas/}")")
+    elif [[ "$SOURCE_STAGE_DIR" == /* ]]; then
+      _stage_tarball_dir=$(_canonicalize_abs_mount_path "SOURCE_STAGE_DIR parent" "$(dirname "$SOURCE_STAGE_DIR")")
+    fi
+  fi
+fi
+
+_RESERVED_CLUSTER_MOUNTS=(
+  "/dev/shm"
+  "/run/cluster-stage"
+  "/run/cluster"
+  "/run/cluster-config"
+)
 
 HOST_VOLUME_MOUNTS=""
 HOST_VOLUME_DEFS=""
@@ -674,8 +720,8 @@ if [ -n "$HOST_VOLUMES" ]; then
       log_error "Invalid host_volumes format: '${_pair}'; expected /host/path:/container/path[:ro|:rw]"
       exit 1
     fi
-    _host_path=$(_normalize_abs_mount_path "host_volumes host path" "${_parts[0]}")
-    _container_path=$(_normalize_abs_mount_path "host_volumes container path" "${_parts[1]}")
+    _host_path=$(_canonicalize_abs_mount_path "host_volumes host path" "${_parts[0]}")
+    _container_path=$(_canonicalize_abs_mount_path "host_volumes container path" "${_parts[1]}")
     _vol_mode="${_parts[2]:-rw}"
     _vol_mode=$(printf '%s' "$_vol_mode" | tr '[:upper:]' '[:lower:]')
     case "$_vol_mode" in
@@ -685,41 +731,57 @@ if [ -n "$HOST_VOLUMES" ]; then
         exit 1
         ;;
     esac
-    case "$_container_path" in
-      /dev/shm|/run/cluster-stage|/run/cluster|/run/cluster-config)
-        log_error "host_volumes container path '${_container_path}' collides with a reserved cluster-run mount"
+    for _reserved in "${_RESERVED_CLUSTER_MOUNTS[@]}"; do
+      if _paths_overlap "$_container_path" "$_reserved"; then
+        log_error "host_volumes container path '${_container_path}' overlaps runtime-owned mount '${_reserved}'"
         exit 1
-        ;;
-    esac
+      fi
+    done
+    if [ -n "$SOURCE_STAGE_DIR" ] && [ -n "$_canon_source_mount" ] && _paths_overlap "$_container_path" "$_canon_source_mount"; then
+      log_error "host_volumes container path '${_container_path}' overlaps staged source path '${_canon_source_mount}'"
+      exit 1
+    fi
     case "$_seen_container_paths" in
       *"|${_container_path}|"*)
         log_error "host_volumes contains duplicate container path '${_container_path}'"
         exit 1
         ;;
     esac
-    # Filter paths that duplicate active default NAS mounts.
+    # Reject conflicts with active default NAS mounts; only deduplicate identical declarations.
     _is_default=false
     for _def_entry in "${DEFAULT_NAS_VOLUMES[@]+"${DEFAULT_NAS_VOLUMES[@]}"}"; do
-      _def_path="${_def_entry#*|}"; _def_path="${_def_path%%|*}"
-      if [ "$_container_path" = "$_def_path" ]; then
-        _is_default=true
-        break
+      IFS='|' read -r _def_name _def_cpath _def_hpath <<< "$_def_entry"
+      if [ "$_container_path" = "$_def_cpath" ]; then
+        if [ "$_host_path" = "$_def_hpath" ] && [ "$_vol_mode" = "$DEFAULT_NAS_MOUNTS" ]; then
+          _is_default=true
+          break
+        fi
+        log_error "host_volumes entry '${_pair}' conflicts with active default_nas_mounts=${DEFAULT_NAS_MOUNTS} mount (${_def_hpath}:${_def_cpath}:${DEFAULT_NAS_MOUNTS}); set default_nas_mounts=none to customize"
+        exit 1
       fi
     done
     if [ "$_is_default" = true ]; then
-      log_warn "host_volumes entry '${_pair}' uses default mount path ${_container_path}; skipped to avoid duplication."
+      _seen_container_paths+="${_container_path}|"
+      log_warn "host_volumes entry '${_pair}' matches active default mount ${_container_path} (${_vol_mode}); skipped to avoid duplication."
       continue
+    fi
+    if [ -n "$SOURCE_STAGE_DIR" ] && [ "$DEFAULT_NAS_MOUNTS" != "none" ] && [ -n "$_stage_tarball_dir" ] \
+       && _paths_overlap "$_container_path" "$_stage_tarball_dir"; then
+      log_error "host_volumes container path '${_container_path}' overlaps staged source directory '${_stage_tarball_dir}'"
+      exit 1
     fi
     _seen_container_paths+="${_container_path}|"
     _vol_name="host-vol-${_vol_idx}"
+    _escaped_container_path=$(yaml_escape_value "$_container_path")
+    _escaped_host_path=$(yaml_escape_value "$_host_path")
     HOST_VOLUME_MOUNTS+="        - name: ${_vol_name}"$'\n'
-    HOST_VOLUME_MOUNTS+="          mountPath: ${_container_path}"$'\n'
+    HOST_VOLUME_MOUNTS+="          mountPath: \"${_escaped_container_path}\""$'\n'
     if [ "$_vol_mode" = "ro" ]; then
       HOST_VOLUME_MOUNTS+="          readOnly: true"$'\n'
     fi
     HOST_VOLUME_DEFS+="    - name: ${_vol_name}"$'\n'
     HOST_VOLUME_DEFS+="      hostPath:"$'\n'
-    HOST_VOLUME_DEFS+="        path: ${_host_path}"$'\n'
+    HOST_VOLUME_DEFS+="        path: \"${_escaped_host_path}\""$'\n'
     if [ "$_vol_mode" = "ro" ]; then
       HOST_VOLUME_DEFS+="        type: Directory"$'\n'
     else
@@ -743,13 +805,14 @@ if [ -n "$SOURCE_STAGE_DIR" ]; then
   if [ "$DEFAULT_NAS_MOUNTS" = "none" ]; then
     _stage_host_dir="$(dirname "$SOURCE_STAGE_DIR")"
     _stage_base="$(basename "$SOURCE_STAGE_DIR")"
-    _validate_abs_mount_path "SOURCE_STAGE_DIR parent" "$_stage_host_dir"
+    _stage_host_dir=$(_canonicalize_abs_mount_path "SOURCE_STAGE_DIR parent" "$_stage_host_dir")
     if [[ ! "$_stage_base" =~ ^[A-Za-z0-9._-]+$ ]]; then
       log_error "Invalid SOURCE_STAGE_DIR filename: '${_stage_base}'"
       exit 1
     fi
+    _escaped_stage_host_dir=$(yaml_escape_value "$_stage_host_dir")
     STAGE_VOLUME_MOUNT="        - name: cluster-stage"$'\n'"          mountPath: /run/cluster-stage"$'\n'"          readOnly: true"
-    STAGE_VOLUME_DEF="    - name: cluster-stage"$'\n'"      hostPath:"$'\n'"        path: ${_stage_host_dir}"$'\n'"        type: Directory"
+    STAGE_VOLUME_DEF="    - name: cluster-stage"$'\n'"      hostPath:"$'\n'"        path: \"${_escaped_stage_host_dir}\""$'\n'"        type: Directory"
     TARBALL_PATH_IN_POD="/run/cluster-stage/${_stage_base}"
   elif [[ "$SOURCE_STAGE_DIR" == /wl_nas/* ]]; then
     TARBALL_PATH_IN_POD="/mnt/wl_nas/${SOURCE_STAGE_DIR#/wl_nas/}"

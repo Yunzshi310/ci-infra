@@ -2322,6 +2322,45 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(dg_vol["path"], "/nas_aisw/vllmci_dgcache")
         self.assertEqual(dg_vol["type"], "DirectoryOrCreate")
 
+        # 4. Equivalent default NAS declarations deduplicate cleanly, while non-overlapping siblings under /run work.
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script(
+            "submit.sh",
+            INPUT_HOST_VOLUMES="/nas_aisw/./:/nas_aisw/:rw,/data/other:/run/other:ro,/data/stage2:/run/cluster-stage2:ro",
+        )
+        self.assertEqual(rc, 0, text)
+        spec = self.worker_manifest(0)["spec"]
+        mounts = {m["mountPath"]: m for m in spec["containers"][0]["volumeMounts"]}
+        self.assertEqual(sum(1 for m in spec["containers"][0]["volumeMounts"] if m["mountPath"] == "/nas_aisw"), 1)
+        self.assertNotIn("readOnly", mounts["/nas_aisw"])
+        self.assertIs(mounts["/run/other"]["readOnly"], True)
+        self.assertIs(mounts["/run/cluster-stage2"]["readOnly"], True)
+
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script(
+            "submit.sh",
+            INPUT_DEFAULT_NAS_MOUNTS="ro",
+            INPUT_HOST_VOLUMES="/nas_aisw:/nas_aisw:ro",
+        )
+        self.assertEqual(rc, 0, text)
+        spec = self.worker_manifest(0)["spec"]
+        mounts = {m["mountPath"]: m for m in spec["containers"][0]["volumeMounts"]}
+        self.assertEqual(sum(1 for m in spec["containers"][0]["volumeMounts"] if m["mountPath"] == "/nas_aisw"), 1)
+        self.assertIs(mounts["/nas_aisw"]["readOnly"], True)
+
+        # 5. Legacy 2-part paths containing spaces and '=' continue to work and round-trip via YAML.
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script(
+            "submit.sh",
+            INPUT_HOST_VOLUMES="/data/model cache:/mnt/model cache,/data/model=v1:/mnt/models=v1",
+        )
+        self.assertEqual(rc, 0, text)
+        spec = self.worker_manifest(0)["spec"]
+        mounts = {m["mountPath"]: m for m in spec["containers"][0]["volumeMounts"]}
+        vols = {v["name"]: v for v in spec["volumes"]}
+        self.assertEqual(vols[mounts["/mnt/model cache"]["name"]]["hostPath"]["path"], "/data/model cache")
+        self.assertEqual(vols[mounts["/mnt/models=v1"]["name"]]["hostPath"]["path"], "/data/model=v1")
+
     def test_default_nas_mounts_and_host_volumes_reject_invalid_inputs(self):
         bad_cases = [
             {"INPUT_DEFAULT_NAS_MOUNTS": "bogus"},
@@ -2332,10 +2371,37 @@ class LifecycleTests(unittest.TestCase):
             {"INPUT_HOST_VOLUMES": "relative:/mnt/rel:ro"},
             {"INPUT_HOST_VOLUMES": "/a:/run/cluster-stage:ro"},
             {"INPUT_HOST_VOLUMES": "/a:/mnt/dup:ro,/b:/mnt/dup:rw"},
+            # Conflicts with active default NAS mode or host source
+            {"INPUT_HOST_VOLUMES": "/nas_aisw:/nas_aisw:ro"},
+            {"INPUT_HOST_VOLUMES": "/wl_nas:/mnt/wl_nas:ro"},
+            {"INPUT_HOST_VOLUMES": "/other:/nas_aisw:rw"},
+            {"INPUT_DEFAULT_NAS_MOUNTS": "ro", "INPUT_HOST_VOLUMES": "/nas_aisw:/nas_aisw:rw"},
+            {"INPUT_DEFAULT_NAS_MOUNTS": "ro", "INPUT_HOST_VOLUMES": "/other:/nas_aisw:ro"},
+            # Canonical single-dot / double-slash duplicates and root path
+            {"INPUT_HOST_VOLUMES": "/a:/mnt/dup:ro,/b:/mnt/./dup:ro"},
+            {"INPUT_HOST_VOLUMES": "/a:/mnt/dup:ro,/b:/mnt//dup/:ro"},
+            {"INPUT_HOST_VOLUMES": "/nas_aisw:/nas_aisw:rw,/nas_aisw:/nas_aisw/.:rw"},
+            {"INPUT_HOST_VOLUMES": "/a:/:ro"},
+            {"INPUT_HOST_VOLUMES": "/a:/./:ro"},
+            # Component-bounded overlaps with runtime-owned mounts
+            {"INPUT_HOST_VOLUMES": "/a:/run:ro"},
+            {"INPUT_HOST_VOLUMES": "/a:/run/cluster-stage/sub:ro"},
+            {"INPUT_HOST_VOLUMES": "/a:/run/./cluster-stage:ro"},
+            {"INPUT_HOST_VOLUMES": f"/a:{self.shm.parent}:ro"},
+            {"INPUT_HOST_VOLUMES": f"/a:{self.shm}:ro"},
+            {"INPUT_HOST_VOLUMES": f"/a:{self.shm}/sub:ro"},
+            {"INPUT_HOST_VOLUMES": "/a:/run/cluster/sub:ro"},
+            {"INPUT_HOST_VOLUMES": "/a:/run/cluster-config/sub:ro"},
+            # Overlaps with staged source extraction dir and active non-none staging tarball dir
+            {"INPUT_DEFAULT_NAS_MOUNTS": "none", "SOURCE_STAGE_DIR": "/wl_nas/devops/101-1/job-x/source.tar.gz", "INPUT_HOST_VOLUMES": "/a:/workspace/source:ro"},
+            {"INPUT_DEFAULT_NAS_MOUNTS": "none", "SOURCE_STAGE_DIR": "/wl_nas/devops/101-1/job-x/source.tar.gz", "INPUT_HOST_VOLUMES": "/a:/workspace:ro"},
+            {"INPUT_DEFAULT_NAS_MOUNTS": "none", "SOURCE_STAGE_DIR": "/wl_nas/devops/101-1/job-x/source.tar.gz", "INPUT_HOST_VOLUMES": "/a:/workspace/source/sub:ro"},
+            {"SOURCE_STAGE_DIR": "/wl_nas/devops/101-1/job-x/source.tar.gz", "INPUT_HOST_VOLUMES": "/a:/mnt/wl_nas/devops:ro"},
             {"INPUT_DEFAULT_NAS_MOUNTS": "none", "SOURCE_STAGE_DIR": "/wl_nas/../escape/source.tar.gz"},
         ]
         for env_overrides in bad_cases:
             with self.subTest(env=env_overrides):
+                (self.root / "calls.jsonl").unlink(missing_ok=True)
                 self.configure([pod(0, scheduled=EPOCH)])
                 rc, outputs, _ = self.run_script("submit.sh", **env_overrides)
                 self.assertNotEqual(rc, 0)
