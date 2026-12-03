@@ -2264,6 +2264,84 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(outputs["deadline"], str(EPOCH + 59 + 120))
         self.assertEqual(outputs["task_racks"], '["rack-a","rack-a"]')
 
+    def test_default_nas_mounts_modes_and_readonly_host_volumes(self):
+        # 1. Default (rw): keeps /nas_aisw, /mnt/wl_nas, /wl_nas read-write and supports legacy 2-part host_volumes.
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script(
+            "submit.sh", INPUT_HOST_VOLUMES="/data/in:/mnt/in"
+        )
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(outputs["job_status"], "scheduled")
+        spec = self.worker_manifest(0)["spec"]
+        mounts = {m["mountPath"]: m for m in spec["containers"][0]["volumeMounts"]}
+        vols = {v["name"]: v for v in spec["volumes"]}
+        for path in ("/nas_aisw", "/mnt/wl_nas", "/wl_nas", "/mnt/in"):
+            self.assertIn(path, mounts)
+            self.assertNotIn("readOnly", mounts[path])
+            self.assertEqual(vols[mounts[path]["name"]]["hostPath"]["type"], "DirectoryOrCreate")
+
+        # 2. default_nas_mounts=ro: marks all 3 default NAS mounts readOnly: true with hostPath.type=Directory.
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script(
+            "submit.sh", INPUT_DEFAULT_NAS_MOUNTS="ro"
+        )
+        self.assertEqual(rc, 0, text)
+        spec = self.worker_manifest(0)["spec"]
+        mounts = {m["mountPath"]: m for m in spec["containers"][0]["volumeMounts"]}
+        vols = {v["name"]: v for v in spec["volumes"]}
+        for path in ("/nas_aisw", "/mnt/wl_nas", "/wl_nas"):
+            self.assertIs(mounts[path]["readOnly"], True)
+            self.assertEqual(vols[mounts[path]["name"]]["hostPath"]["type"], "Directory")
+
+        # 3. default_nas_mounts=none: omits default NAS roots, mounts staging dir :ro at /run/cluster-stage,
+        #    and honors per-volume :ro / :rw modes under /nas_aisw.
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script(
+            "submit.sh",
+            INPUT_DEFAULT_NAS_MOUNTS="none",
+            SOURCE_STAGE_DIR="/wl_nas/devops/101-1/job-x/source.tar.gz",
+            INPUT_HOST_VOLUMES="/nas_aisw/datasets/hf_cache:/nas_aisw/datasets/hf_cache:ro, /nas_aisw/vllmci_dgcache/:/nas_aisw/vllmci_dgcache:rw",
+        )
+        self.assertEqual(rc, 0, text)
+        spec = self.worker_manifest(0)["spec"]
+        container = spec["containers"][0]
+        mounts = {m["mountPath"]: m for m in container["volumeMounts"]}
+        vols = {v["name"]: v for v in spec["volumes"]}
+        for root_path in ("/nas_aisw", "/mnt/wl_nas", "/wl_nas"):
+            self.assertNotIn(root_path, mounts)
+        self.assertIs(mounts["/run/cluster-stage"]["readOnly"], True)
+        stage_vol = vols[mounts["/run/cluster-stage"]["name"]]["hostPath"]
+        self.assertEqual(stage_vol["path"], "/wl_nas/devops/101-1/job-x")
+        self.assertEqual(stage_vol["type"], "Directory")
+        self.assertIn("/run/cluster-stage/source.tar.gz", " ".join(container["args"]))
+
+        self.assertIs(mounts["/nas_aisw/datasets/hf_cache"]["readOnly"], True)
+        self.assertEqual(vols[mounts["/nas_aisw/datasets/hf_cache"]["name"]]["hostPath"]["type"], "Directory")
+        self.assertNotIn("readOnly", mounts["/nas_aisw/vllmci_dgcache"])
+        dg_vol = vols[mounts["/nas_aisw/vllmci_dgcache"]["name"]]["hostPath"]
+        self.assertEqual(dg_vol["path"], "/nas_aisw/vllmci_dgcache")
+        self.assertEqual(dg_vol["type"], "DirectoryOrCreate")
+
+    def test_default_nas_mounts_and_host_volumes_reject_invalid_inputs(self):
+        bad_cases = [
+            {"INPUT_DEFAULT_NAS_MOUNTS": "bogus"},
+            {"INPUT_DEFAULT_NAS_MOUNTS": "none", "INPUT_DMESG_POLICY": "always"},
+            {"INPUT_DEFAULT_NAS_MOUNTS": "ro", "INPUT_LAUNCH_MODE": "master", "INPUT_NNODES": "2"},
+            {"INPUT_HOST_VOLUMES": "/a:/b:rx"},
+            {"INPUT_HOST_VOLUMES": "/a/../secret:/mnt/secret:ro"},
+            {"INPUT_HOST_VOLUMES": "relative:/mnt/rel:ro"},
+            {"INPUT_HOST_VOLUMES": "/a:/run/cluster-stage:ro"},
+            {"INPUT_HOST_VOLUMES": "/a:/mnt/dup:ro,/b:/mnt/dup:rw"},
+            {"INPUT_DEFAULT_NAS_MOUNTS": "none", "SOURCE_STAGE_DIR": "/wl_nas/../escape/source.tar.gz"},
+        ]
+        for env_overrides in bad_cases:
+            with self.subTest(env=env_overrides):
+                self.configure([pod(0, scheduled=EPOCH)])
+                rc, outputs, _ = self.run_script("submit.sh", **env_overrides)
+                self.assertNotEqual(rc, 0)
+                self.assertEqual(outputs["job_status"], "failed")
+                self.assertFalse(any(call["args"][0] == "create" for call in self.calls("kubectl")))
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--fake":

@@ -114,7 +114,8 @@ that name. Existing destinations are kept as-is, while missing paths are warning
 | `namespace` | no | `default` | Kubernetes namespace |
 | `timeout_minutes` | no | `60` | Combined scheduling and execution limit; when `execution_timeout_minutes` is set, bounds Pending scheduling time |
 | `execution_timeout_minutes` | no | | Optional post-scheduling execution limit after all Pods reach `PodScheduled` |
-| `host_volumes` | no | | `/host/a:/ctr/a,/host/b:/ctr/b`; NAS mounts are added by default |
+| `host_volumes` | no | | `/host/a:/ctr/a[:ro\|:rw],...`; active default NAS paths are skipped |
+| `default_nas_mounts` | no | `rw` | `rw`, `ro`, or `none` (`none` omits default NAS roots and mounts only the run staging dir at `/run/cluster-stage:ro`) |
 | `extra_env` | no | | `KEY1=VAL1,KEY2=VAL2` |
 | `master_port` | no | `29500` | Rendezvous port |
 | `cleanup_policy` | no | `always` | Accepted but not applied; resource removal is unconditional |

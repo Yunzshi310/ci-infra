@@ -419,16 +419,16 @@ class StagingTests(unittest.TestCase):
     def test_master_action_inputs_and_internal_output_handoff(self):
         existing = {"nnodes", "nproc_per_node", "command", "image", "namespace", "timeout_minutes",
                     "execution_timeout_minutes",
-                    "host_volumes", "extra_env", "master_port", "cleanup_policy", "source_dir",
+                    "host_volumes", "default_nas_mounts", "extra_env", "master_port", "cleanup_policy", "source_dir",
                     "node_selector", "container_options", "artifact_paths", "job_suffix", "dmesg_policy",
                     "rack_policy", "rack_count", "log_dir"}
         self.assertEqual(set(self.action["inputs"]) - existing, {"launch_mode", "setup_command", "ssh_port"})
         for key, default in (("launch_mode", "each-node"), ("setup_command", ""), ("ssh_port", "2222"),
-                             ("execution_timeout_minutes", "")):
+                             ("execution_timeout_minutes", ""), ("default_nas_mounts", "rw")):
             self.assertEqual(str(self.action["inputs"][key]["default"]), default)
             self.assertIs(self.action["inputs"][key].get("required", False), False)
         steps = {step["id"]: step for step in self.action["runs"]["steps"] if "id" in step}
-        for key in ("launch_mode", "setup_command", "ssh_port", "execution_timeout_minutes"):
+        for key in ("launch_mode", "setup_command", "ssh_port", "execution_timeout_minutes", "default_nas_mounts"):
             self.assertEqual(steps["submit"]["env"]["INPUT_" + key.upper()], "${{ inputs." + key + " }}")
         for name in ("monitor", "cleanup"):
             self.assertEqual(steps[name]["env"]["INPUT_LAUNCH_MODE"], "${{ inputs.launch_mode }}")

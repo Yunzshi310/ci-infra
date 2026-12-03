@@ -54,9 +54,13 @@ inputs:
     required: false
     default: ''
   host_volumes:
-    description: 'Host directory mounts in /host/path1:/container/path1,/host/path2:/container/path2 format (comma-separated; leave empty for no additional mounts). /nas_aisw and /mnt/wl_nas are mounted by default and need not be repeated; entries with the same container paths are skipped automatically.'
+    description: 'Host directory mounts in /host/path1:/container/path1[:ro|:rw],... format (comma-separated; optional :ro/:rw defaults to rw; leave empty for no additional mounts). Active default NAS mount paths (/nas_aisw, /mnt/wl_nas, /wl_nas when default_nas_mounts is rw/ro) are skipped automatically.'
     required: false
     default: ''
+  default_nas_mounts:
+    description: 'Control default hostPath NAS mounts (/nas_aisw, /mnt/wl_nas, /wl_nas) in worker pods: rw (default, read-write), ro (read-only), or none (omit default NAS root mounts; when source_dir is staged, mounts only the run-scoped staging directory read-only at /run/cluster-stage). Non-never dmesg_policy and multi-node master mode require rw.'
+    required: false
+    default: 'rw'
   extra_env:
     description: 'Additional environment variables in KEY1=VAL1,KEY2=VAL2 format (comma-separated).'
     required: false
@@ -274,6 +278,7 @@ runs:
         INPUT_TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
         INPUT_EXECUTION_TIMEOUT_MINUTES: ${{ inputs.execution_timeout_minutes }}
         INPUT_HOST_VOLUMES: ${{ inputs.host_volumes }}
+        INPUT_DEFAULT_NAS_MOUNTS: ${{ inputs.default_nas_mounts }}
         INPUT_EXTRA_ENV: ${{ inputs.extra_env }}
         INPUT_MASTER_PORT: ${{ inputs.master_port }}
         INPUT_CLEANUP_POLICY: ${{ inputs.cleanup_policy }}
