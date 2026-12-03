@@ -2234,6 +2234,36 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(outputs["job_status"], "scheduled")
         self.assertEqual(outputs["deadline"], str(EPOCH + 59 + 120))
 
+    def test_execution_timeout_final_poll_admits_last_interval_schedule_and_rejects_expiry(self):
+        expected = {30: ("scheduled", str(EPOCH + 30 + 120)),
+                    59: ("scheduled", str(EPOCH + 59 + 120)),
+                    60: ("timeout", str(EPOCH + 60)),
+                    None: ("timeout", str(EPOCH + 60))}
+        for offset, (exp_status, exp_deadline) in expected.items():
+            with self.subTest(offset=offset):
+                later = [] if offset is None else [(EPOCH + offset, [pod(0, scheduled=EPOCH + offset)])]
+                self.configure([pod(0)], later=later)
+                rc, outputs, text = self.run_script(
+                    "submit.sh", INPUT_TIMEOUT_MINUTES="1", INPUT_EXECUTION_TIMEOUT_MINUTES="2")
+                self.assertEqual(rc, 0, text)
+                self.assertEqual(outputs["job_status"], exp_status)
+                self.assertEqual(outputs["deadline"], exp_deadline)
+
+        # Multi-node rack placement lookup also works when final expiry snapshot admits +59s scheduling.
+        self.configure(
+            [pod(0), pod(1)],
+            later=[(EPOCH + 59, [pod(0, scheduled=EPOCH + 55), pod(1, scheduled=EPOCH + 59)])],
+            nodes=[rack_node("node-0", "rack-a"), rack_node("node-1", "rack-a")],
+        )
+        rc, outputs, text = self.run_script(
+            "submit.sh", INPUT_NNODES="2", INPUT_NODE_SELECTOR="board-type=ZW-M890P",
+            INPUT_RACK_POLICY="same", INPUT_TIMEOUT_MINUTES="1",
+            INPUT_EXECUTION_TIMEOUT_MINUTES="2")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(outputs["job_status"], "scheduled")
+        self.assertEqual(outputs["deadline"], str(EPOCH + 59 + 120))
+        self.assertEqual(outputs["task_racks"], '["rack-a","rack-a"]')
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--fake":
