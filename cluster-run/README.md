@@ -112,7 +112,8 @@ that name. Existing destinations are kept as-is, while missing paths are warning
 | `nnodes` | no | `0` | Single-pod mode at `0`; otherwise the number of gang-scheduled pods |
 | `nproc_per_node` | no | `1` | PPU cards requested per pod (`alibabacloud.com/ppu`) |
 | `namespace` | no | `default` | Kubernetes namespace |
-| `timeout_minutes` | no | `60` | Combined scheduling and execution limit; expiry records `timeout` and removes job resources |
+| `timeout_minutes` | no | `60` | Combined scheduling and execution limit; when `execution_timeout_minutes` is set, bounds Pending scheduling time |
+| `execution_timeout_minutes` | no | | Optional post-scheduling execution limit after all Pods reach `PodScheduled` |
 | `host_volumes` | no | | `/host/a:/ctr/a,/host/b:/ctr/b`; NAS mounts are added by default |
 | `extra_env` | no | | `KEY1=VAL1,KEY2=VAL2` |
 | `master_port` | no | `29500` | Rendezvous port |

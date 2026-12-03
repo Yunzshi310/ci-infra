@@ -2155,6 +2155,115 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(outputs["execution_ppu_card_hours"], "20.6667")
         self.assertFalse(self.calls("sleep"))
 
+    def test_omitted_execution_timeout_preserves_shared_deadline(self):
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script("submit.sh", INPUT_TIMEOUT_MINUTES="90")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(outputs["job_status"], "scheduled")
+        self.assertEqual(outputs["deadline"], str(EPOCH + 5400))
+        self.assertNotIn("pod_deadline", outputs)
+        manifest = self.worker_manifest()
+        env_map = {item["name"]: item["value"] for item in manifest["spec"]["containers"][0]["env"] if "value" in item}
+        self.assertEqual(env_map["PPU_DEADLINE"], str(EPOCH + 5400))
+
+    def test_execution_timeout_never_scheduled_pending_expires_at_queue_budget(self):
+        self.configure([pod(0)])
+        rc, outputs, text = self.run_script(
+            "submit.sh", INPUT_TIMEOUT_MINUTES="3", INPUT_EXECUTION_TIMEOUT_MINUTES="1")
+        self.assertEqual(rc, 0, text)
+        self.assert_reported(outputs, "timeout", 1)
+        self.assertEqual(outputs["duration_seconds"], "180")
+        self.assertEqual(outputs["unscheduled_pods"], "1")
+        self.assertEqual(int((self.root / "clock").read_text()), EPOCH + 180)
+
+    def test_execution_timeout_resets_monitor_deadline_after_late_scheduling(self):
+        pending = [pod(0), pod(1)]
+        scheduled = [pod(0, scheduled=EPOCH + 140), pod(1, scheduled=EPOCH + 150)]
+        self.configure(pending, later=[(EPOCH + 150, scheduled)], block_logs=True)
+        rc, submitted, text = self.run_script(
+            "submit.sh", INPUT_LAUNCH_MODE="master", INPUT_NNODES="2",
+            INPUT_TIMEOUT_MINUTES="3", INPUT_EXECUTION_TIMEOUT_MINUTES="1")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(submitted["job_status"], "scheduled")
+        self.assertEqual(submitted["deadline"], str(EPOCH + 210))
+        self.assertEqual(submitted["pod_deadline"], str(EPOCH + 240))
+        manifest = self.worker_manifest()
+        self.assertGreaterEqual(manifest["spec"]["activeDeadlineSeconds"], 240)
+        self.assertLessEqual(manifest["spec"]["activeDeadlineSeconds"], 250)
+        env_map = {item["name"]: item["value"] for item in manifest["spec"]["containers"][0]["env"] if "value" in item}
+        self.assertEqual(env_map["PPU_DEADLINE"], str(EPOCH + 240))
+
+        # Monitor times out at scheduled_epoch + execution_timeout (EPOCH + 210), not EPOCH + 240
+        rc, outputs, text = self.run_script(
+            "monitor.sh", INPUT_LAUNCH_MODE="master", INPUT_NNODES="2",
+            JOB_START_TIME=submitted["start_time"], JOB_DEADLINE=submitted["deadline"],
+            JOB_POD_DEADLINE=submitted["pod_deadline"])
+        self.assertEqual(rc, 0, text)
+        self.assert_reported(outputs, "timeout", 2)
+        self.assertEqual(int((self.root / "clock").read_text()), EPOCH + 210)
+
+        # On-time master command completion using POD_DEADLINE is accepted when <= JOB_DEADLINE
+        master = pod(0, "Succeeded", EPOCH + 150, started=EPOCH + 155, finished=EPOCH + 205)
+        master["status"]["containerStatuses"][0]["state"]["terminated"]["message"] = json.dumps({
+            "source": "cluster-master-runtime", "outcome": "command", "deadline": EPOCH + 240,
+            "rank": 0, "command_finished_at": f"{EPOCH + 204}.123456789", "exit_code": 0})
+        worker = pod(1, "Running", EPOCH + 150, started=EPOCH + 155)
+        self.configure([master, worker], now=EPOCH + 210, logs=["done"])
+        rc, ok_out, ok_text = self.run_script(
+            "monitor.sh", INPUT_LAUNCH_MODE="master", INPUT_NNODES="2",
+            JOB_START_TIME=submitted["start_time"], JOB_DEADLINE=submitted["deadline"],
+            JOB_POD_DEADLINE=submitted["pod_deadline"])
+        self.assertEqual(rc, 0, ok_text)
+        self.assert_reported(ok_out, "succeeded", 2)
+
+    def test_execution_timeout_rejects_overdue_and_accepts_on_time_late_observed_schedule(self):
+        # Overdue PodScheduled (>= DEADLINE) observed before next sleep must timeout.
+        for sched_offset in (60, 61):
+            with self.subTest(sched_offset=sched_offset):
+                self.configure([pod(0, scheduled=EPOCH + sched_offset)], now=EPOCH)
+                rc, outputs, text = self.run_script(
+                    "submit.sh", INPUT_TIMEOUT_MINUTES="1", INPUT_EXECUTION_TIMEOUT_MINUTES="2")
+                self.assertEqual(rc, 0, text)
+                self.assert_reported(outputs, "timeout", 1)
+
+        # On-time PodScheduled (< DEADLINE) starts execution budget from PodScheduled epoch.
+        self.configure([pod(0, scheduled=EPOCH + 59)], now=EPOCH)
+        rc, outputs, text = self.run_script(
+            "submit.sh", INPUT_TIMEOUT_MINUTES="1", INPUT_EXECUTION_TIMEOUT_MINUTES="2")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(outputs["job_status"], "scheduled")
+        self.assertEqual(outputs["deadline"], str(EPOCH + 59 + 120))
+
+    def test_execution_timeout_final_poll_admits_last_interval_schedule_and_rejects_expiry(self):
+        expected = {30: ("scheduled", str(EPOCH + 30 + 120)),
+                    59: ("scheduled", str(EPOCH + 59 + 120)),
+                    60: ("timeout", str(EPOCH + 60)),
+                    None: ("timeout", str(EPOCH + 60))}
+        for offset, (exp_status, exp_deadline) in expected.items():
+            with self.subTest(offset=offset):
+                later = [] if offset is None else [(EPOCH + offset, [pod(0, scheduled=EPOCH + offset)])]
+                self.configure([pod(0)], later=later)
+                rc, outputs, text = self.run_script(
+                    "submit.sh", INPUT_TIMEOUT_MINUTES="1", INPUT_EXECUTION_TIMEOUT_MINUTES="2")
+                self.assertEqual(rc, 0, text)
+                self.assertEqual(outputs["job_status"], exp_status)
+                self.assertEqual(outputs["deadline"], exp_deadline)
+
+        # Multi-node rack placement lookup also works when final expiry snapshot admits +59s scheduling.
+        self.configure(
+            [pod(0), pod(1)],
+            later=[(EPOCH + 59, [pod(0, scheduled=EPOCH + 55), pod(1, scheduled=EPOCH + 59)])],
+            nodes=[rack_node("node-0", "rack-a"), rack_node("node-1", "rack-a")],
+        )
+        rc, outputs, text = self.run_script(
+            "submit.sh", INPUT_NNODES="2", INPUT_NODE_SELECTOR="board-type=ZW-M890P",
+            INPUT_RACK_POLICY="same", INPUT_TIMEOUT_MINUTES="1",
+            INPUT_EXECUTION_TIMEOUT_MINUTES="2")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(outputs["job_status"], "scheduled")
+        self.assertEqual(outputs["deadline"], str(EPOCH + 59 + 120))
+        self.assertEqual(outputs["task_racks"], '["rack-a","rack-a"]')
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--fake":

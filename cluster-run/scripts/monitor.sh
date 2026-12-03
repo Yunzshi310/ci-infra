@@ -18,6 +18,7 @@ NNODES="${INPUT_NNODES:-0}"
 [ "$NNODES" -eq 0 ] && NNODES=1
 START_TIME="${JOB_START_TIME:?}"
 DEADLINE="${JOB_DEADLINE:?}"
+POD_DEADLINE="${JOB_POD_DEADLINE:-$DEADLINE}"
 TASK_FILE="/wl_nas/devops/ppu-dashboard/tasks/${JOB_NAME}.json"
 POD_W0="${JOB_NAME}-worker-0"
 FINAL_STATUS="failed"
@@ -180,16 +181,16 @@ while true; do
     exit "$rc"
   fi
   if [ "$MASTER_MULTI" = true ]; then
-    POD_SNAPSHOT=$(printf '%s' "$POD_SNAPSHOT" | jq --argjson deadline "$DEADLINE" --arg prefix "${JOB_NAME}-worker-" '
+    POD_SNAPSHOT=$(printf '%s' "$POD_SNAPSHOT" | jq --argjson deadline "$DEADLINE" --argjson pod_deadline "$POD_DEADLINE" --arg prefix "${JOB_NAME}-worker-" '
       .items |= map(. as $pod |
         ((.status.containerStatuses[0].state.terminated.message // "" | fromjson?) // {}) as $message |
         . + {_cluster_timeout: (.status.reason == "DeadlineExceeded" or
           (($message | type) == "object" and $message.source == "cluster-master-runtime" and
-           $message.outcome == "timeout" and $message.deadline == $deadline and
+           $message.outcome == "timeout" and ($message.deadline == $deadline or $message.deadline == $pod_deadline) and
            $message.rank == (($pod.metadata.name | ltrimstr($prefix) | tonumber?) // -1))),
           _cluster_command_finished_at:
             (if ($message | type) == "object" and $message.source == "cluster-master-runtime" and
-                $message.outcome == "command" and $message.deadline == $deadline and $message.rank == 0 and
+                $message.outcome == "command" and ($message.deadline == $deadline or $message.deadline == $pod_deadline) and $message.rank == 0 and
                 $pod.metadata.name == ($prefix + "0") and
                 ($message.command_finished_at | type) == "string" and
                 ($message.command_finished_at | test("^[0-9]{1,10}\\.[0-9]{9}$")) and

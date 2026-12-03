@@ -46,9 +46,13 @@ inputs:
     required: false
     default: 'default'
   timeout_minutes:
-    description: 'Minutes allowed for scheduling and execution together; exceeding the limit records timeout and cleans up resources.'
+    description: 'Minutes allowed for scheduling and execution together; when execution_timeout_minutes is set, caps Pending scheduling wait before Pods are scheduled.'
     required: false
     default: '60'
+  execution_timeout_minutes:
+    description: 'Optional minutes allowed after all Pods reach PodScheduled (replaces remaining budget for execution monitoring when set; empty preserves shared timeout_minutes).'
+    required: false
+    default: ''
   host_volumes:
     description: 'Host directory mounts in /host/path1:/container/path1,/host/path2:/container/path2 format (comma-separated; leave empty for no additional mounts). /nas_aisw and /mnt/wl_nas are mounted by default and need not be repeated; entries with the same container paths are skipped automatically.'
     required: false
@@ -191,6 +195,8 @@ runs:
         INPUT_NNODES: ${{ inputs.nnodes }}
         INPUT_LAUNCH_MODE: ${{ inputs.launch_mode }}
         INPUT_SSH_PORT: ${{ inputs.ssh_port }}
+        INPUT_TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+        INPUT_EXECUTION_TIMEOUT_MINUTES: ${{ inputs.execution_timeout_minutes }}
       run: |
         echo "::group::Check action inputs and PodGroup availability"
         if [ -z "$INPUT_IMAGE" ]; then
@@ -211,6 +217,14 @@ runs:
         fi
         if ! [[ "$INPUT_SSH_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$INPUT_SSH_PORT" -gt 65535 ]; then
           echo "::error::ssh_port must be between 1 and 65535"
+          exit 1
+        fi
+        if ! [[ "${INPUT_TIMEOUT_MINUTES:-60}" =~ ^[1-9][0-9]*$ ]]; then
+          echo "::error::timeout_minutes must be a positive integer"
+          exit 1
+        fi
+        if [ -n "${INPUT_EXECUTION_TIMEOUT_MINUTES:-}" ] && ! [[ "${INPUT_EXECUTION_TIMEOUT_MINUTES}" =~ ^[1-9][0-9]*$ ]]; then
+          echo "::error::execution_timeout_minutes must be a positive integer when set"
           exit 1
         fi
         if [ "$INPUT_NNODES" != "0" ]; then
@@ -258,6 +272,7 @@ runs:
         INPUT_IMAGE: ${{ inputs.image }}
         INPUT_NAMESPACE: ${{ inputs.namespace }}
         INPUT_TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+        INPUT_EXECUTION_TIMEOUT_MINUTES: ${{ inputs.execution_timeout_minutes }}
         INPUT_HOST_VOLUMES: ${{ inputs.host_volumes }}
         INPUT_EXTRA_ENV: ${{ inputs.extra_env }}
         INPUT_MASTER_PORT: ${{ inputs.master_port }}
@@ -288,6 +303,7 @@ runs:
         JOB_NAME: ${{ steps.naming.outputs.job_name }}
         JOB_START_TIME: ${{ steps.submit.outputs.start_time }}
         JOB_DEADLINE: ${{ steps.submit.outputs.deadline }}
+        JOB_POD_DEADLINE: ${{ steps.submit.outputs.pod_deadline }}
         INPUT_LAUNCH_MODE: ${{ inputs.launch_mode }}
         MASTER_RUNTIME_DIR: ${{ steps.submit.outputs.master_runtime_dir }}
         INPUT_NAMESPACE: ${{ inputs.namespace }}

@@ -133,6 +133,7 @@ SOURCE_PREPARE=""
 IMAGE="${INPUT_IMAGE:-}"
 NAMESPACE="${INPUT_NAMESPACE:-default}"
 TIMEOUT_MINUTES="${INPUT_TIMEOUT_MINUTES:-60}"
+EXECUTION_TIMEOUT_MINUTES="${INPUT_EXECUTION_TIMEOUT_MINUTES:-}"
 HOST_VOLUMES="${INPUT_HOST_VOLUMES:-}"
 EXTRA_ENV="${INPUT_EXTRA_ENV:-}"
 MASTER_PORT="${INPUT_MASTER_PORT:-29500}"
@@ -176,6 +177,22 @@ DEFAULT_NAS_VOLUMES=(
   "wl-nas-direct|/wl_nas|/wl_nas"
 )
 
+case "$TIMEOUT_MINUTES" in
+  ''|*[!0-9]*|0*)
+    if ! [[ "$TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]]; then
+      log_error "timeout_minutes must be a positive integer; got '${TIMEOUT_MINUTES}'"
+      exit 1
+    fi
+    ;;
+esac
+EXEC_TIMEOUT=0
+if [ -n "$EXECUTION_TIMEOUT_MINUTES" ]; then
+  if ! [[ "$EXECUTION_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]]; then
+    log_error "execution_timeout_minutes must be a positive integer when set; got '${EXECUTION_TIMEOUT_MINUTES}'"
+    exit 1
+  fi
+  EXEC_TIMEOUT=$(( EXECUTION_TIMEOUT_MINUTES * 60 ))
+fi
 TIMEOUT=$(( TIMEOUT_MINUTES * 60 ))
 
 if [ -z "$IMAGE" ]; then
@@ -212,11 +229,16 @@ fi
 set_output "job_name" "$JOB_NAME"
 START_TIME=$(date +%s)
 DEADLINE=$(( START_TIME + TIMEOUT ))
+POD_DEADLINE=$(( DEADLINE + EXEC_TIMEOUT ))
 set_output "start_time" "$START_TIME"
 set_output "deadline" "$DEADLINE"
+[ -z "$EXECUTION_TIMEOUT_MINUTES" ] || set_output "pod_deadline" "$POD_DEADLINE"
 
 kube_request() {
   local remaining=$(( DEADLINE - $(date +%s) ))
+  if [ "$remaining" -le 0 ] && [ "${FINAL_EXPIRY_CHECK_ACTIVE:-false}" = "true" ]; then
+    remaining=$(( POD_DEADLINE - $(date +%s) ))
+  fi
   [ "$remaining" -gt 0 ] || return 124
   [ "$remaining" -gt 10 ] && remaining=10
   # This kubectl's in-cluster credentials stop resolving when a nonzero request timeout is set.
@@ -828,9 +850,11 @@ if [ "$MASTER_MULTI" = true ]; then
   kube_request delete secret "${JOB_NAME}-ssh" -n "$NAMESPACE" --ignore-not-found=true --wait=false
   prepare_master_secret
   MASTER_SERVICE_OPTIONS="  publishNotReadyAddresses: true"
-  # Runtime enforces DEADLINE; Kubernetes allows ten seconds to publish its result.
+  # Runtime enforces POD_DEADLINE; Kubernetes allows ten seconds to publish its result.
+  _pod_active_deadline=$((POD_DEADLINE - $(date +%s) + 10))
+  [ "$_pod_active_deadline" -ge 1 ] || _pod_active_deadline=1
   MASTER_POD_OPTIONS="  automountServiceAccountToken: false
-  activeDeadlineSeconds: $((DEADLINE - $(date +%s) + 10))"
+  activeDeadlineSeconds: ${_pod_active_deadline}"
   MASTER_CONTAINER_OPTIONS="      readinessProbe:
         exec:
           command: [\"/bin/bash\", \"-c\", \"test -f /run/cluster/ready\"]
@@ -1040,7 +1064,7 @@ ${MASTER_CONTAINER_OPTIONS}
         - name: PPU_SSH_PORT
           value: "${SSH_PORT}"
         - name: PPU_DEADLINE
-          value: "${DEADLINE}"
+          value: "${POD_DEADLINE}"
         - name: POD_IP
           valueFrom:
             fieldRef:
@@ -1096,26 +1120,57 @@ fi
 
 log_info "Waiting for PPU scheduling (shared job timeout: ${TIMEOUT}s)..."
 
+FINAL_EXPIRY_CHECK_DONE=false
+FINAL_EXPIRY_CHECK_ACTIVE=false
+
 while true; do
   NOW=$(date +%s)
   ELAPSED=$(( NOW - START_TIME ))
   if [ "$NOW" -ge "$DEADLINE" ]; then
-    log_error "PPU scheduling timed out after ${TIMEOUT}s"
-    FINAL_STATUS="timeout"
-    exit 0
+    if [ -z "$EXECUTION_TIMEOUT_MINUTES" ] || [ "$FINAL_EXPIRY_CHECK_DONE" = "true" ]; then
+      log_error "PPU scheduling timed out after ${TIMEOUT}s"
+      FINAL_STATUS="timeout"
+      set_output "job_status" "$FINAL_STATUS"
+      exit 0
+    fi
+    FINAL_EXPIRY_CHECK_DONE=true
+    FINAL_EXPIRY_CHECK_ACTIVE=true
   fi
 
   POD_SNAPSHOT=$(kube_request get pods -n "$NAMESPACE" -l "ppu-job=$JOB_NAME" -o json)
-  if [ -f "${TASK_FILE:-}" ] && printf '%s' "$POD_SNAPSHOT" | jq -e 'any(.items[]; .status.phase == "Running" or .status.phase == "Succeeded")' >/dev/null; then
-    (
-      flock -w 5 9 || exit 0
-      if jq -e '(.status == "pending" or .status == "scheduled") and ((.end_time // "") == "")' "$TASK_FILE" >/dev/null; then
-        jq '.status = "running"' "$TASK_FILE" > "${TASK_FILE}.tmp" && mv "${TASK_FILE}.tmp" "$TASK_FILE"
-      fi
-    ) 9> "${TASK_FILE}.lock"
-  fi
   SCHEDULED=$(printf '%s' "$POD_SNAPSHOT" | jq '[.items[] | select(any(.status.conditions[]?; .type == "PodScheduled" and .status == "True"))] | length')
   if [ "$SCHEDULED" -eq "$NNODES" ]; then
+    if [ -n "$EXECUTION_TIMEOUT_MINUTES" ]; then
+      SCHEDULED_EPOCH=0
+      _sched_count=0
+      while IFS= read -r _sched_ts; do
+        _sched_count=$(( _sched_count + 1 ))
+        _ts_epoch=0
+        if [ -n "$_sched_ts" ]; then
+          _ts_epoch=$(date -d "$_sched_ts" +%s 2>/dev/null || echo 0)
+        fi
+        [ "$_ts_epoch" -gt 0 ] || _ts_epoch=$(date +%s)
+        [ "$_ts_epoch" -gt "$SCHEDULED_EPOCH" ] && SCHEDULED_EPOCH=$_ts_epoch
+      done < <(printf '%s' "$POD_SNAPSHOT" | jq -r '
+        .items[] | ([.status.conditions[]? | select(.type == "PodScheduled" and .status == "True") | .lastTransitionTime] | first) // ""')
+      if [ "$_sched_count" -ne "$NNODES" ] || [ "$SCHEDULED_EPOCH" -le 0 ]; then
+        SCHEDULED_EPOCH=$(date +%s)
+      fi
+      if [ "$SCHEDULED_EPOCH" -ge "$DEADLINE" ]; then
+        log_error "PPU scheduling timed out after ${TIMEOUT}s (scheduled_epoch=${SCHEDULED_EPOCH}, deadline=${DEADLINE})"
+        FINAL_STATUS="timeout"
+        set_output "job_status" "$FINAL_STATUS"
+        exit 0
+      fi
+    fi
+    if [ -f "${TASK_FILE:-}" ] && printf '%s' "$POD_SNAPSHOT" | jq -e 'any(.items[]; .status.phase == "Running" or .status.phase == "Succeeded")' >/dev/null; then
+      (
+        flock -w 5 9 || exit 0
+        if jq -e '(.status == "pending" or .status == "scheduled") and ((.end_time // "") == "")' "$TASK_FILE" >/dev/null; then
+          jq '.status = "running"' "$TASK_FILE" > "${TASK_FILE}.tmp" && mv "${TASK_FILE}.tmp" "$TASK_FILE"
+        fi
+      ) 9> "${TASK_FILE}.lock"
+    fi
     if [ -n "$RACK_POLICY" ]; then
       RACK_MAP_FILE="$MANIFEST_DIR/node-racks.json"
       if kube_request get nodes -o json | jq -c '
@@ -1134,10 +1189,31 @@ while true; do
     else
       printf '%s' "$POD_SNAPSHOT" | jq -r '.items[] | "Pod \(.metadata.name) -> Node: \(.spec.nodeName)"'
     fi
+    if [ -n "$EXECUTION_TIMEOUT_MINUTES" ]; then
+      [ "$SCHEDULED_EPOCH" -ge "$START_TIME" ] || SCHEDULED_EPOCH=$START_TIME
+      EXEC_DEADLINE=$(( SCHEDULED_EPOCH + EXEC_TIMEOUT ))
+      set_output "deadline" "$EXEC_DEADLINE"
+      log_info "Execution budget: ${EXECUTION_TIMEOUT_MINUTES}min (${EXEC_TIMEOUT}s) from scheduled_epoch=${SCHEDULED_EPOCH} (deadline=${EXEC_DEADLINE})"
+    fi
     FINAL_STATUS="scheduled"
     set_output "job_status" "$FINAL_STATUS"
     log_info "All ${NNODES} worker pods are scheduled"
     exit 0
+  fi
+  if [ "$FINAL_EXPIRY_CHECK_DONE" = "true" ]; then
+    log_error "PPU scheduling timed out after ${TIMEOUT}s"
+    FINAL_STATUS="timeout"
+    set_output "job_status" "$FINAL_STATUS"
+    exit 0
+  fi
+
+  if [ -f "${TASK_FILE:-}" ] && printf '%s' "$POD_SNAPSHOT" | jq -e 'any(.items[]; .status.phase == "Running" or .status.phase == "Succeeded")' >/dev/null; then
+    (
+      flock -w 5 9 || exit 0
+      if jq -e '(.status == "pending" or .status == "scheduled") and ((.end_time // "") == "")' "$TASK_FILE" >/dev/null; then
+        jq '.status = "running"' "$TASK_FILE" > "${TASK_FILE}.tmp" && mv "${TASK_FILE}.tmp" "$TASK_FILE"
+      fi
+    ) 9> "${TASK_FILE}.lock"
   fi
 
   FAILED=$(printf '%s' "$POD_SNAPSHOT" | jq '[.items[] | select(.status.phase == "Failed")] | length')
