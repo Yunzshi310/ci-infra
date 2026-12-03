@@ -133,6 +133,7 @@ SOURCE_PREPARE=""
 IMAGE="${INPUT_IMAGE:-}"
 NAMESPACE="${INPUT_NAMESPACE:-default}"
 TIMEOUT_MINUTES="${INPUT_TIMEOUT_MINUTES:-60}"
+EXECUTION_TIMEOUT_MINUTES="${INPUT_EXECUTION_TIMEOUT_MINUTES:-}"
 HOST_VOLUMES="${INPUT_HOST_VOLUMES:-}"
 EXTRA_ENV="${INPUT_EXTRA_ENV:-}"
 MASTER_PORT="${INPUT_MASTER_PORT:-29500}"
@@ -176,6 +177,22 @@ DEFAULT_NAS_VOLUMES=(
   "wl-nas-direct|/wl_nas|/wl_nas"
 )
 
+case "$TIMEOUT_MINUTES" in
+  ''|*[!0-9]*|0*)
+    if ! [[ "$TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]]; then
+      log_error "timeout_minutes must be a positive integer; got '${TIMEOUT_MINUTES}'"
+      exit 1
+    fi
+    ;;
+esac
+EXEC_TIMEOUT=0
+if [ -n "$EXECUTION_TIMEOUT_MINUTES" ]; then
+  if ! [[ "$EXECUTION_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]]; then
+    log_error "execution_timeout_minutes must be a positive integer when set; got '${EXECUTION_TIMEOUT_MINUTES}'"
+    exit 1
+  fi
+  EXEC_TIMEOUT=$(( EXECUTION_TIMEOUT_MINUTES * 60 ))
+fi
 TIMEOUT=$(( TIMEOUT_MINUTES * 60 ))
 
 if [ -z "$IMAGE" ]; then
@@ -212,8 +229,10 @@ fi
 set_output "job_name" "$JOB_NAME"
 START_TIME=$(date +%s)
 DEADLINE=$(( START_TIME + TIMEOUT ))
+POD_DEADLINE=$(( DEADLINE + EXEC_TIMEOUT ))
 set_output "start_time" "$START_TIME"
 set_output "deadline" "$DEADLINE"
+[ -z "$EXECUTION_TIMEOUT_MINUTES" ] || set_output "pod_deadline" "$POD_DEADLINE"
 
 kube_request() {
   local remaining=$(( DEADLINE - $(date +%s) ))
@@ -828,9 +847,11 @@ if [ "$MASTER_MULTI" = true ]; then
   kube_request delete secret "${JOB_NAME}-ssh" -n "$NAMESPACE" --ignore-not-found=true --wait=false
   prepare_master_secret
   MASTER_SERVICE_OPTIONS="  publishNotReadyAddresses: true"
-  # Runtime enforces DEADLINE; Kubernetes allows ten seconds to publish its result.
+  # Runtime enforces POD_DEADLINE; Kubernetes allows ten seconds to publish its result.
+  _pod_active_deadline=$((POD_DEADLINE - $(date +%s) + 10))
+  [ "$_pod_active_deadline" -ge 1 ] || _pod_active_deadline=1
   MASTER_POD_OPTIONS="  automountServiceAccountToken: false
-  activeDeadlineSeconds: $((DEADLINE - $(date +%s) + 10))"
+  activeDeadlineSeconds: ${_pod_active_deadline}"
   MASTER_CONTAINER_OPTIONS="      readinessProbe:
         exec:
           command: [\"/bin/bash\", \"-c\", \"test -f /run/cluster/ready\"]
@@ -1040,7 +1061,7 @@ ${MASTER_CONTAINER_OPTIONS}
         - name: PPU_SSH_PORT
           value: "${SSH_PORT}"
         - name: PPU_DEADLINE
-          value: "${DEADLINE}"
+          value: "${POD_DEADLINE}"
         - name: POD_IP
           valueFrom:
             fieldRef:
@@ -1133,6 +1154,21 @@ while true; do
       fi
     else
       printf '%s' "$POD_SNAPSHOT" | jq -r '.items[] | "Pod \(.metadata.name) -> Node: \(.spec.nodeName)"'
+    fi
+    if [ -n "$EXECUTION_TIMEOUT_MINUTES" ]; then
+      SCHEDULED_EPOCH=0
+      while IFS= read -r _sched_ts; do
+        [ -n "$_sched_ts" ] || continue
+        _ts_epoch=$(date -d "$_sched_ts" +%s 2>/dev/null || echo 0)
+        [ "$_ts_epoch" -gt "$SCHEDULED_EPOCH" ] && SCHEDULED_EPOCH=$_ts_epoch
+      done < <(printf '%s' "$POD_SNAPSHOT" | jq -r '
+        .items[] | [.status.conditions[]? | select(.type == "PodScheduled" and .status == "True") | .lastTransitionTime] | first // empty')
+      [ "$SCHEDULED_EPOCH" -gt 0 ] || SCHEDULED_EPOCH=$(date +%s)
+      [ "$SCHEDULED_EPOCH" -ge "$START_TIME" ] || SCHEDULED_EPOCH=$START_TIME
+      [ "$SCHEDULED_EPOCH" -le "$DEADLINE" ] || SCHEDULED_EPOCH=$DEADLINE
+      EXEC_DEADLINE=$(( SCHEDULED_EPOCH + EXEC_TIMEOUT ))
+      set_output "deadline" "$EXEC_DEADLINE"
+      log_info "Execution budget: ${EXECUTION_TIMEOUT_MINUTES}min (${EXEC_TIMEOUT}s) from scheduled_epoch=${SCHEDULED_EPOCH} (deadline=${EXEC_DEADLINE})"
     fi
     FINAL_STATUS="scheduled"
     set_output "job_status" "$FINAL_STATUS"
