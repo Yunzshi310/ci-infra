@@ -643,10 +643,9 @@ if [ -n "$DNS_POLICY" ]; then
   _append_pod_option "dnsPolicy: ${DNS_POLICY}"
 fi
 
-_canonicalize_abs_mount_path() {
+_canonicalize_source_mount_path() {
   local _label=$1 _raw=$2
-  local _path_re='^/[A-Za-z0-9._/@+= -]+$'
-  if [ -z "$_raw" ] || [[ "$_raw" =~ [[:cntrl:]] ]] || [[ ! "$_raw" =~ $_path_re ]]; then
+  if [ -z "$_raw" ] || [[ ! "$_raw" =~ ^/ ]] || [[ "$_raw" =~ [[:cntrl:]] ]]; then
     log_error "${_label}: invalid absolute path '${_raw}'"
     exit 1
   fi
@@ -677,18 +676,51 @@ _canonicalize_abs_mount_path() {
   printf '%s' "$_joined"
 }
 
+_canonicalize_abs_mount_path() {
+  local _label=$1 _raw=$2
+  local _path_re='^/[A-Za-z0-9._/@+= -]+$'
+  if [ -z "$_raw" ] || [[ "$_raw" =~ [[:cntrl:]] ]] || [[ ! "$_raw" =~ $_path_re ]]; then
+    log_error "${_label}: invalid absolute path '${_raw}'"
+    exit 1
+  fi
+  _canonicalize_source_mount_path "$_label" "$_raw"
+}
+
 _paths_overlap() {
   local _a=$1 _b=$2
   [ "$_a" = "$_b" ] || [ "$_a" = "/" ] || [ "$_b" = "/" ] || [[ "$_a" == "$_b"/* ]] || [[ "$_b" == "$_a"/* ]]
 }
 
+_RESERVED_CLUSTER_MOUNTS=(
+  "/dev/shm"
+  "/run/cluster-stage"
+  "/run/cluster"
+  "/run/cluster-config"
+)
+
 _canon_source_mount=""
 _stage_tarball_dir=""
 if [ -n "$SOURCE_STAGE_DIR" ]; then
-  _src_path_re='^/[A-Za-z0-9._/@+= -]+$'
-  if [ -n "$SOURCE_MOUNT_PATH" ] && [[ ! "$SOURCE_MOUNT_PATH" =~ [[:cntrl:]] ]] \
-     && [[ "$SOURCE_MOUNT_PATH" =~ $_src_path_re ]] && [[ ! "$SOURCE_MOUNT_PATH" =~ (^|/)\.\.(/|$) ]]; then
-    _canon_source_mount=$(_canonicalize_abs_mount_path "source_dir" "$SOURCE_MOUNT_PATH")
+  if [[ "$SOURCE_MOUNT_PATH" == /* ]]; then
+    _canon_source_mount=$(_canonicalize_source_mount_path "source_dir" "$SOURCE_MOUNT_PATH")
+    for _reserved in "${_RESERVED_CLUSTER_MOUNTS[@]}"; do
+      if _paths_overlap "$_canon_source_mount" "$_reserved"; then
+        log_error "source_dir '${_canon_source_mount}' overlaps runtime-owned mount '${_reserved}'"
+        exit 1
+      fi
+    done
+    if [ "$DEFAULT_NAS_MOUNTS" = "ro" ]; then
+      for _def_entry in "${DEFAULT_NAS_VOLUMES[@]+"${DEFAULT_NAS_VOLUMES[@]}"}"; do
+        IFS='|' read -r _def_name _def_cpath _def_hpath <<< "$_def_entry"
+        if _paths_overlap "$_canon_source_mount" "$_def_cpath"; then
+          log_error "source_dir '${_canon_source_mount}' overlaps read-only default mount '${_def_cpath}'"
+          exit 1
+        fi
+      done
+    fi
+  elif [ -n "$HOST_VOLUMES" ] || [ "$DEFAULT_NAS_MOUNTS" != "rw" ]; then
+    log_error "source_dir must be an absolute path when source staging is combined with host_volumes or default_nas_mounts=${DEFAULT_NAS_MOUNTS} (got '${SOURCE_MOUNT_PATH}')"
+    exit 1
   fi
   if [ "$DEFAULT_NAS_MOUNTS" != "none" ]; then
     if [[ "$SOURCE_STAGE_DIR" == /wl_nas/* ]]; then
@@ -698,13 +730,6 @@ if [ -n "$SOURCE_STAGE_DIR" ]; then
     fi
   fi
 fi
-
-_RESERVED_CLUSTER_MOUNTS=(
-  "/dev/shm"
-  "/run/cluster-stage"
-  "/run/cluster"
-  "/run/cluster-config"
-)
 
 HOST_VOLUME_MOUNTS=""
 HOST_VOLUME_DEFS=""

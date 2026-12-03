@@ -2361,6 +2361,18 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(vols[mounts["/mnt/model cache"]["name"]]["hostPath"]["path"], "/data/model cache")
         self.assertEqual(vols[mounts["/mnt/models=v1"]["name"]]["hostPath"]["path"], "/data/model=v1")
 
+        # 6. Non-overlapping host_volumes with an apostrophe-containing source_dir succeeds.
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script(
+            "submit.sh",
+            INPUT_DEFAULT_NAS_MOUNTS="none",
+            SOURCE_STAGE_DIR="/wl_nas/devops/101-1/job-x/source.tar.gz",
+            INPUT_SOURCE_DIR="/workspace/source 'quoted",
+            INPUT_HOST_VOLUMES="/data/in:/mnt/in:ro",
+        )
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(outputs["job_status"], "scheduled")
+
     def test_default_nas_mounts_and_host_volumes_reject_invalid_inputs(self):
         bad_cases = [
             {"INPUT_DEFAULT_NAS_MOUNTS": "bogus"},
@@ -2392,10 +2404,16 @@ class LifecycleTests(unittest.TestCase):
             {"INPUT_HOST_VOLUMES": f"/a:{self.shm}/sub:ro"},
             {"INPUT_HOST_VOLUMES": "/a:/run/cluster/sub:ro"},
             {"INPUT_HOST_VOLUMES": "/a:/run/cluster-config/sub:ro"},
-            # Overlaps with staged source extraction dir and active non-none staging tarball dir
+            # Overlaps with staged source extraction dir (including apostrophe paths, relative paths, ro NAS, reserved)
             {"INPUT_DEFAULT_NAS_MOUNTS": "none", "SOURCE_STAGE_DIR": "/wl_nas/devops/101-1/job-x/source.tar.gz", "INPUT_HOST_VOLUMES": "/a:/workspace/source:ro"},
             {"INPUT_DEFAULT_NAS_MOUNTS": "none", "SOURCE_STAGE_DIR": "/wl_nas/devops/101-1/job-x/source.tar.gz", "INPUT_HOST_VOLUMES": "/a:/workspace:ro"},
             {"INPUT_DEFAULT_NAS_MOUNTS": "none", "SOURCE_STAGE_DIR": "/wl_nas/devops/101-1/job-x/source.tar.gz", "INPUT_HOST_VOLUMES": "/a:/workspace/source/sub:ro"},
+            {"INPUT_DEFAULT_NAS_MOUNTS": "none", "SOURCE_STAGE_DIR": "/wl_nas/devops/101-1/job-x/source.tar.gz", "INPUT_SOURCE_DIR": "/workspace/source 'quoted", "INPUT_HOST_VOLUMES": "/a:/workspace:ro"},
+            {"SOURCE_STAGE_DIR": "/wl_nas/devops/101-1/job-x/source.tar.gz", "INPUT_SOURCE_DIR": "/workspace/source 'quoted", "INPUT_HOST_VOLUMES": "/a:/workspace:ro"},
+            {"SOURCE_STAGE_DIR": "/wl_nas/devops/101-1/job-x/source.tar.gz", "INPUT_SOURCE_DIR": "relative-source", "INPUT_HOST_VOLUMES": "/a:/workspace:ro"},
+            {"INPUT_DEFAULT_NAS_MOUNTS": "none", "SOURCE_STAGE_DIR": "/wl_nas/devops/101-1/job-x/source.tar.gz", "INPUT_SOURCE_DIR": "relative-source"},
+            {"INPUT_DEFAULT_NAS_MOUNTS": "ro", "SOURCE_STAGE_DIR": "/wl_nas/devops/101-1/job-x/source.tar.gz", "INPUT_SOURCE_DIR": "/nas_aisw/extracted"},
+            {"INPUT_DEFAULT_NAS_MOUNTS": "none", "SOURCE_STAGE_DIR": "/wl_nas/devops/101-1/job-x/source.tar.gz", "INPUT_SOURCE_DIR": "/run/cluster-stage/extracted"},
             {"SOURCE_STAGE_DIR": "/wl_nas/devops/101-1/job-x/source.tar.gz", "INPUT_HOST_VOLUMES": "/a:/mnt/wl_nas/devops:ro"},
             {"INPUT_DEFAULT_NAS_MOUNTS": "none", "SOURCE_STAGE_DIR": "/wl_nas/../escape/source.tar.gz"},
         ]
