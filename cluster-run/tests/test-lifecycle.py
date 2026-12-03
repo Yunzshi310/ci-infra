@@ -2216,6 +2216,24 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(rc, 0, ok_text)
         self.assert_reported(ok_out, "succeeded", 2)
 
+    def test_execution_timeout_rejects_overdue_and_accepts_on_time_late_observed_schedule(self):
+        # Overdue PodScheduled (>= DEADLINE) observed before next sleep must timeout.
+        for sched_offset in (60, 61):
+            with self.subTest(sched_offset=sched_offset):
+                self.configure([pod(0, scheduled=EPOCH + sched_offset)], now=EPOCH)
+                rc, outputs, text = self.run_script(
+                    "submit.sh", INPUT_TIMEOUT_MINUTES="1", INPUT_EXECUTION_TIMEOUT_MINUTES="2")
+                self.assertEqual(rc, 0, text)
+                self.assert_reported(outputs, "timeout", 1)
+
+        # On-time PodScheduled (< DEADLINE) starts execution budget from PodScheduled epoch.
+        self.configure([pod(0, scheduled=EPOCH + 59)], now=EPOCH)
+        rc, outputs, text = self.run_script(
+            "submit.sh", INPUT_TIMEOUT_MINUTES="1", INPUT_EXECUTION_TIMEOUT_MINUTES="2")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(outputs["job_status"], "scheduled")
+        self.assertEqual(outputs["deadline"], str(EPOCH + 59 + 120))
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--fake":

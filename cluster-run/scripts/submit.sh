@@ -1164,8 +1164,12 @@ while true; do
       done < <(printf '%s' "$POD_SNAPSHOT" | jq -r '
         .items[] | [.status.conditions[]? | select(.type == "PodScheduled" and .status == "True") | .lastTransitionTime] | first // empty')
       [ "$SCHEDULED_EPOCH" -gt 0 ] || SCHEDULED_EPOCH=$(date +%s)
+      if [ "$SCHEDULED_EPOCH" -ge "$DEADLINE" ]; then
+        log_error "PPU scheduling timed out after ${TIMEOUT}s (scheduled_epoch=${SCHEDULED_EPOCH}, deadline=${DEADLINE})"
+        FINAL_STATUS="timeout"
+        exit 0
+      fi
       [ "$SCHEDULED_EPOCH" -ge "$START_TIME" ] || SCHEDULED_EPOCH=$START_TIME
-      [ "$SCHEDULED_EPOCH" -le "$DEADLINE" ] || SCHEDULED_EPOCH=$DEADLINE
       EXEC_DEADLINE=$(( SCHEDULED_EPOCH + EXEC_TIMEOUT ))
       set_output "deadline" "$EXEC_DEADLINE"
       log_info "Execution budget: ${EXECUTION_TIMEOUT_MINUTES}min (${EXEC_TIMEOUT}s) from scheduled_epoch=${SCHEDULED_EPOCH} (deadline=${EXEC_DEADLINE})"
