@@ -122,6 +122,7 @@ that name. Existing destinations are kept as-is, while missing paths are warning
 | `node_selector` | no | | `KEY1=VAL1,...`, merged into `spec.nodeSelector` |
 | `rack_policy` | no | | `same` for one automatically selected ICN rack, `spread` for balanced multi-rack placement; empty imposes no rack constraint |
 | `rack_count` | no | | Exact rack count with `spread`, between 2 and `nnodes`; empty uses all eligible racks |
+| `segment_policy` | no | | `same` keeps all workers in one automatically selected ICN segment (810E only); empty imposes no segment constraint |
 | `container_options` | no | | YAML snippet, see below |
 | `artifact_paths` | no | | Extra paths (one per line) staged with the source |
 | `job_suffix` | no | | Readable segment of resource names; a unique hash is always appended |
@@ -239,7 +240,7 @@ An active policy requires `board-type=ZW-M890P` in `node_selector` and nodes wit
 `icn-rack` label; other conditions such as `nic-type` are combined with it.
 `spread` requires `nnodes >= 2`. A simultaneous explicit `icn-rack` node selector
 is rejected; use that selector only when the policy is empty. 810E has no rack
-labels and rejects either active policy.
+labels and rejects either active policy; use `segment_policy` for 810E segment placement.
 
 `same` uses required task-scoped rack affinity; the first assumed worker anchors
 placement. Kubernetes does not backtrack the whole gang to another rack if the
@@ -284,6 +285,33 @@ can keep the group queued; the Action does not switch racks after submission or
 relax the count. Explicit per-rack names and counts are not an input; a fixed
 single-rack selector remains available when `rack_policy` is empty.
 
+### `segment_policy`
+
+810E nodes have no ICN rack; their interconnect domain is a segment, carried by the
+node label `segment` (for example `segment=SG23`). `segment_policy: same` keeps all
+workers of a job inside one automatically selected segment:
+
+```yaml
+nnodes: 2
+nproc_per_node: 8
+node_selector: "board-type=OAM-810E"
+segment_policy: same
+```
+
+Only `same` is supported; there is no spread or count variant. An active policy
+requires `board-type=OAM-810E` or `board-type=ZW-810E` in `node_selector` (normalized
+to `OAM-810E`) and nodes with a `segment` label; it is mutually exclusive with
+`rack_policy` and `rack_count`. A simultaneous explicit `segment` node selector is
+rejected; use that selector only when the policy is empty to pin one segment.
+
+Placement uses the same mechanism as `rack_policy: same`: required `segment` node
+affinity plus task-scoped pod affinity with `topologyKey: segment`, so the first
+assumed worker anchors the segment and Kubernetes does not backtrack the whole gang
+to another segment when it lacks capacity. A single worker is also supported.
+Unavailable placement waits within `timeout_minutes`; constraints are never silently
+relaxed. Scheduled-pod logs include the actual node segment, and `task_segments`
+reports the per-worker values in rank order.
+
 ### `container_options`
 
 | Key | Maps to |
@@ -299,11 +327,12 @@ single-rack selector remains available when `rack_policy` is empty.
 
 When `cpus` or `memory` is not set, limits are computed per card and then capped:
 `ZW-M890P` uses 31 cores and 256Gi (memory capped at 2048Gi), while `OAM-810E`
-(including `ZW-810E`) uses 11 cores and 112Gi, with memory capped at
-`min(cards * 112, 1600)Gi`. The 1600Gi cap stays below the ~1743Gi allocatable on
-the smallest 810E node (kubelet system-reserved), so a 16-card whole-node job no
-longer requests more memory than fits and deadlock gang scheduling; partial-node
-jobs (<=14 cards) are unchanged. To request more, set `container_options.memory`
+(including `ZW-810E`) uses 11 cores and 100Gi, with memory capped at
+`min(cards * 100, 1600)Gi`. The 810E per-card values are the whole-node caps
+(176 cores / 1600Gi) divided evenly over 16 cards, so a whole-node job requests
+exactly the caps. The caps stay below node allocatable, leaving headroom for
+daemons and co-tenant jobs so whole-node jobs never deadlock gang scheduling.
+To request more, set `container_options.memory`
 explicitly — the cap only applies to the auto-computed default.
 Without a `board-type` selector, `OAM-810E` values are used.
 Board equivalence affects resource defaults only; node selection retains the supplied label value.
@@ -348,6 +377,8 @@ Variables declared in the workflow or job `env` context are forwarded automatica
 | `occupied_ppu_card_hours` | PPU card-hours from pod scheduling until completion, including image pulling and startup |
 | `execution_ppu_card_hours` | PPU card-hours while worker containers are running |
 | `task_pods` | Comma-separated worker pod names |
+| `task_racks` | JSON array of `icn-rack` values per worker in rank order; empty unless `rack_policy` is set |
+| `task_segments` | JSON array of `segment` values per worker in rank order; empty unless `segment_policy` is set |
 
 The queue duration is measured from the first pod creation until every pod is scheduled. For a pod
 that never schedules, it is measured until the job ends. Both card-hours metrics sum each

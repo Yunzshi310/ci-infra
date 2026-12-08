@@ -387,7 +387,12 @@ class StagingTests(unittest.TestCase):
                 if "OUTCOME" in key:
                     env[key] = "failure" if '[ "$ALLOCATION_OUTCOME" = failure ]' in script else "success"
                 elif key == "ALLOCATION_STATUS":
-                    env[key] = "timeout" if '[ "$ALLOCATION_STATUS" = timeout ]' in script else "succeeded"
+                    if '[ "$ALLOCATION_STATUS" = timeout ]' in script:
+                        env[key] = "timeout"
+                    elif '[ "$ALLOCATION_STATUS" = failed ]' in script:
+                        env[key] = "failed"
+                    else:
+                        env[key] = "succeeded"
                 elif key == "ALLOCATION_PODS":
                     env[key] = ""
                 else:
@@ -421,7 +426,7 @@ class StagingTests(unittest.TestCase):
                     "execution_timeout_minutes",
                     "host_volumes", "extra_env", "master_port", "cleanup_policy", "source_dir",
                     "node_selector", "container_options", "artifact_paths", "job_suffix", "dmesg_policy",
-                    "rack_policy", "rack_count", "log_dir"}
+                    "rack_policy", "rack_count", "segment_policy", "log_dir"}
         self.assertEqual(set(self.action["inputs"]) - existing, {"launch_mode", "setup_command", "ssh_port"})
         for key, default in (("launch_mode", "each-node"), ("setup_command", ""), ("ssh_port", "2222"),
                              ("execution_timeout_minutes", "")):
@@ -448,6 +453,14 @@ class StagingTests(unittest.TestCase):
         self.assertIs(self.action["inputs"]["rack_count"].get("required", False), False)
         self.assertEqual(steps["submit"]["env"]["INPUT_RACK_COUNT"], "${{ inputs.rack_count }}")
         self.assertEqual(self.action["outputs"]["task_racks"]["value"], "${{ steps.submit.outputs.task_racks }}")
+
+    def test_segment_policy_input_is_optional_and_reaches_submission(self):
+        policy = self.action["inputs"]["segment_policy"]
+        self.assertEqual(policy["default"], "")
+        self.assertIs(policy.get("required", False), False)
+        steps = {step["id"]: step for step in self.action["runs"]["steps"] if "id" in step}
+        self.assertEqual(steps["submit"]["env"]["INPUT_SEGMENT_POLICY"], "${{ inputs.segment_policy }}")
+        self.assertEqual(self.action["outputs"]["task_segments"]["value"], "${{ steps.submit.outputs.task_segments }}")
 
     def test_master_preflight_validates_mode_and_port_without_cluster_side_effects(self):
         self.fake("kubectl")

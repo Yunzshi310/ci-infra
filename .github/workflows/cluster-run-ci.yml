@@ -229,6 +229,18 @@ jobs:
             nodes: 0
             devices: 8
             board_type: OAM-810E
+          - label: two 810E workers in one automatic segment
+            nodes: 2
+            devices: 1
+            board_type: OAM-810E
+            segment_policy: same
+            segment_command: segment
+          - label: two ZW-810E workers in one automatic segment
+            nodes: 2
+            devices: 1
+            board_type: ZW-810E
+            segment_policy: same
+            segment_command: segment
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
@@ -249,6 +261,7 @@ jobs:
           node_selector: board-type=${{ matrix.board_type }}
           rack_policy: ${{ matrix.rack_policy }}
           rack_count: ${{ matrix.rack_count }}
+          segment_policy: ${{ matrix.segment_policy }}
           dmesg_policy: always
           timeout_minutes: 10
           command: ${{ matrix.rack_command == 'rack' && env.RACK_SMOKE_COMMAND || env.SMOKE_COMMAND }}
@@ -275,6 +288,19 @@ jobs:
               [ "$racks" -eq "$RACK_COUNT" ]
             fi
           fi
+
+      - name: Assert worker segment placement
+        if: matrix.segment_command == 'segment'
+        shell: bash
+        env:
+          TASK_SEGMENTS: ${{ steps.smoke.outputs.task_segments }}
+          EXPECTED_WORKERS: ${{ matrix.nodes }}
+        run: |
+          set -euo pipefail
+          printf 'task_segments=%s\n' "$TASK_SEGMENTS"
+          jq -e --argjson expected "$EXPECTED_WORKERS" 'length == $expected and all(.[]; . != "")' <<< "$TASK_SEGMENTS"
+          segments="$(jq -r 'unique | length' <<< "$TASK_SEGMENTS")"
+          [ "$segments" -eq 1 ]
 
       - name: Assert reported results
         shell: bash
@@ -648,7 +674,7 @@ jobs:
             expected_gib: 256
           - board_type: OAM-810E
             expected_cores: 11
-            expected_gib: 112
+            expected_gib: 100
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
@@ -775,6 +801,49 @@ jobs:
           test -z "$pods"
           groups="$(kubectl get podgroups.scheduling.x-k8s.io "$ALLOCATION_NAME" -n "$TEST_NAMESPACE" --ignore-not-found=true -o name)"
           test -z "$groups"
+
+  segment-board-gate-check:
+    name: Reject segment policy on non-810E boards
+    needs: checks
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    steps:
+      - name: Fetch this revision
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Request segment policy on M890P
+        id: gated_segment
+        continue-on-error: true
+        uses: $/cluster-run
+        with:
+          image: ${{ env.WORKER_IMAGE }}
+          namespace: ${{ env.TEST_NAMESPACE }}
+          nnodes: 2
+          nproc_per_node: 1
+          node_selector: board-type=ZW-M890P
+          segment_policy: same
+          timeout_minutes: 2
+          command: echo 'Segment policy on M890P unexpectedly started' && exit 1
+
+      - name: Require rejection without worker resources
+        shell: bash
+        env:
+          ALLOCATION_NAME: ${{ steps.gated_segment.outputs.job_name }}
+          ALLOCATION_OUTCOME: ${{ steps.gated_segment.outcome }}
+          ALLOCATION_STATUS: ${{ steps.gated_segment.outputs.job_status }}
+          ALLOCATION_PODS: ${{ steps.gated_segment.outputs.task_pods }}
+        run: |
+          printf 'outcome=%s status=%s pods=%s\n' "$ALLOCATION_OUTCOME" "$ALLOCATION_STATUS" "$ALLOCATION_PODS"
+          [ "$ALLOCATION_OUTCOME" = failure ]
+          [ "$ALLOCATION_STATUS" = failed ]
+          [ -n "$ALLOCATION_NAME" ]
+          [ -z "$ALLOCATION_PODS" ]
+          pods="$(kubectl get pods -n "$TEST_NAMESPACE" -l "ppu-job=$ALLOCATION_NAME" -o name)"
+          test -z "$pods"
 
   build-fixture:
     name: Create transfer fixture

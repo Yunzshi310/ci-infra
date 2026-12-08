@@ -27,7 +27,7 @@ set_output() {
     # hook cannot leave later step env echoes unmasked.
     if [ -n "${INPUT_LOG_DIR:-}" ]; then
       case "$1" in
-        master_runtime_dir|task_racks|task_pods|pod_queue|queue_reason)
+        master_runtime_dir|task_racks|task_segments|task_pods|pod_queue|queue_reason)
           case "$2" in
             ''|*[!0-9.]*)
               # Workflow commands decode %0A/%0D/%25; escape so the registered
@@ -58,6 +58,7 @@ set_output "occupied_ppu_card_hours" "0.0000"
 set_output "execution_ppu_card_hours" "0.0000"
 set_output "task_pods" ""
 set_output "task_racks" ""
+set_output "task_segments" ""
 
 FINAL_STATUS="failed"
 WORKERS_SUBMITTED=false
@@ -155,6 +156,15 @@ if [ -n "$RACK_COUNT" ]; then
     log_error "rack_count must be an integer between 2 and nnodes"
     exit 1
   fi
+fi
+SEGMENT_POLICY="${INPUT_SEGMENT_POLICY:-}"
+case "$SEGMENT_POLICY" in
+  ""|same) ;;
+  *) log_error "segment_policy must be empty or same"; exit 1 ;;
+esac
+if [ -n "$SEGMENT_POLICY" ] && { [ -n "$RACK_POLICY" ] || [ -n "$RACK_COUNT" ]; }; then
+  log_error "segment_policy cannot be combined with rack_policy or rack_count"
+  exit 1
 fi
 SOURCE_STAGE_DIR="${SOURCE_STAGE_DIR:-}"
 SOURCE_MOUNT_PATH="${INPUT_SOURCE_DIR:-/workspace/source}"
@@ -397,6 +407,10 @@ if [ -n "$NODE_SELECTOR" ]; then
       log_error "node_selector cannot set icn-rack when rack_policy is used"
       exit 1
     fi
+    if [ "$_key" = "segment" ] && [ -n "$SEGMENT_POLICY" ]; then
+      log_error "node_selector cannot set segment when segment_policy is used"
+      exit 1
+    fi
     NODE_QUERY_SELECTOR+="${NODE_QUERY_SELECTOR:+,}${_key}=${_val}"
     _ns_items+="    ${_key}: \"${_val}\""$'\n'
   done
@@ -416,6 +430,23 @@ if [ -n "$RACK_POLICY" ]; then
     exit 1
   fi
   log_info "Rack policy: ${RACK_POLICY} (rack names selected by the scheduler)"
+fi
+
+if [ -n "$SEGMENT_POLICY" ]; then
+  if [ "$BOARD_TYPE" != "OAM-810E" ] && [ "$BOARD_TYPE" != "ZW-810E" ]; then
+    log_error "segment_policy requires board-type=OAM-810E or ZW-810E in node_selector; M890P nodes use rack_policy"
+    exit 1
+  fi
+  log_info "Segment policy: ${SEGMENT_POLICY} (segment selected by the scheduler)"
+fi
+
+TOPO_KIND="rack"
+TOPO_LABEL="icn-rack"
+TOPO_POLICY="$RACK_POLICY"
+if [ -n "$SEGMENT_POLICY" ]; then
+  TOPO_KIND="segment"
+  TOPO_LABEL="segment"
+  TOPO_POLICY="$SEGMENT_POLICY"
 fi
 
 # --- Parse container runtime options ---
@@ -546,11 +577,11 @@ if [ -z "$MEMORY" ]; then
       MEMORY_MAX_GI=2048
       ;;
     OAM-810E|ZW-810E|"")
-      MEMORY_PER_PPU_GI=112
-      # Cap below the 1792Gi physical memory of 810E nodes: kubelet system-reserved
-      # leaves ~1743Gi allocatable, so a 16-card whole-node job requesting 1792Gi
-      # never fits and gang scheduling deadlocks. 1600Gi leaves headroom on the
-      # smallest 810E node while partial-node jobs (<=14 cards) stay unchanged.
+      MEMORY_PER_PPU_GI=100
+      # Per-card share of the whole-node cap (1600Gi / 16 cards) so a 16-card
+      # job requests exactly the cap. The cap stays below node allocatable to
+      # leave headroom for daemons and co-tenant jobs; requesting the full
+      # physical memory would deadlock gang scheduling.
       MEMORY_MAX_GI=1600
       ;;
     *)
@@ -1136,13 +1167,13 @@ AFFINITY_EOF
 )
 fi
 
-RACK_TOPOLOGY_YAML=""
-RACK_NODE_MATCH_YAML="                operator: Exists"
+TOPO_SPREAD_YAML=""
+TOPO_NODE_MATCH_YAML="                operator: Exists"
 if [ -n "$RACK_COUNT" ]; then
-  RACK_NODE_MATCH_YAML="                operator: In
+  TOPO_NODE_MATCH_YAML="                operator: In
                 values: ${SELECTED_RACKS}"
 fi
-if [ -n "$RACK_POLICY" ]; then
+if [ -n "$TOPO_POLICY" ]; then
   if [ -z "$POD_AFFINITY_YAML" ]; then
     POD_AFFINITY_YAML="  affinity:"
   fi
@@ -1151,21 +1182,21 @@ if [ -n "$RACK_POLICY" ]; then
       requiredDuringSchedulingIgnoredDuringExecution:
         nodeSelectorTerms:
           - matchExpressions:
-              - key: icn-rack
-${RACK_NODE_MATCH_YAML}"
-  if [ "$RACK_POLICY" = same ] && [ "$NNODES" -gt 1 ]; then
+              - key: ${TOPO_LABEL}
+${TOPO_NODE_MATCH_YAML}"
+  if [ "$TOPO_POLICY" = same ] && [ "$NNODES" -gt 1 ]; then
     POD_AFFINITY_YAML+="
     podAffinity:
       requiredDuringSchedulingIgnoredDuringExecution:
         - labelSelector:
             matchLabels:
               ppu-job: \"${JOB_NAME}\"
-          topologyKey: icn-rack"
-  elif [ "$RACK_POLICY" = spread ]; then
-    RACK_TOPOLOGY_YAML="  topologySpreadConstraints:
+          topologyKey: ${TOPO_LABEL}"
+  elif [ "$TOPO_POLICY" = spread ]; then
+    TOPO_SPREAD_YAML="  topologySpreadConstraints:
     - maxSkew: 1
       minDomains: ${RACK_COUNT:-2}
-      topologyKey: icn-rack
+      topologyKey: ${TOPO_LABEL}
       whenUnsatisfiable: DoNotSchedule
       nodeAffinityPolicy: Honor
       nodeTaintsPolicy: Honor
@@ -1296,7 +1327,7 @@ spec:
   restartPolicy: Never
 ${MASTER_POD_OPTIONS}
 ${POD_AFFINITY_YAML}
-${RACK_TOPOLOGY_YAML}
+${TOPO_SPREAD_YAML}
 ${NODE_SELECTOR_YAML}
 ${POD_LEVEL_OPTIONS_YAML}
   dnsConfig:
@@ -1450,19 +1481,19 @@ while true; do
         fi
       ) 9> "${TASK_FILE}.lock"
     fi
-    if [ -n "$RACK_POLICY" ]; then
-      RACK_MAP_FILE="$MANIFEST_DIR/node-racks.json"
-      if kube_request get nodes -o json | jq -c '
-        .items | map({key: .metadata.name, value: .metadata.labels["icn-rack"]}) | from_entries' > "$RACK_MAP_FILE"; then
-        printf '%s' "$POD_SNAPSHOT" | jq -r --slurpfile racks "$RACK_MAP_FILE" '
-          ($racks[0] // {}) as $map |
-          .items[] | "Pod \(.metadata.name) -> Node: \(.spec.nodeName) (icn-rack=\($map[.spec.nodeName] // "unknown"))"'
-        TASK_RACKS=$(printf '%s' "$POD_SNAPSHOT" | jq -c --slurpfile racks "$RACK_MAP_FILE" '
-          ($racks[0] // {}) as $map |
+    if [ -n "$TOPO_POLICY" ]; then
+      TOPO_MAP_FILE="$MANIFEST_DIR/node-topo.json"
+      if kube_request get nodes -o json | jq -c --arg label "$TOPO_LABEL" '
+        .items | map({key: .metadata.name, value: .metadata.labels[$label]}) | from_entries' > "$TOPO_MAP_FILE"; then
+        printf '%s' "$POD_SNAPSHOT" | jq -r --slurpfile topo "$TOPO_MAP_FILE" --arg label "$TOPO_LABEL" '
+          ($topo[0] // {}) as $map |
+          .items[] | "Pod \(.metadata.name) -> Node: \(.spec.nodeName) (\($label)=\($map[.spec.nodeName] // "unknown"))"'
+        TASK_TOPO=$(printf '%s' "$POD_SNAPSHOT" | jq -c --slurpfile topo "$TOPO_MAP_FILE" '
+          ($topo[0] // {}) as $map |
           [.items | sort_by(.metadata.labels["worker-index"] | tonumber)[] | $map[.spec.nodeName] // ""]')
-        set_output "task_racks" "$TASK_RACKS"
+        set_output "task_${TOPO_KIND}s" "$TASK_TOPO"
       else
-        log_warn "Could not read node rack labels; printing node placement only"
+        log_warn "Could not read node ${TOPO_KIND} labels; printing node placement only"
         printf '%s' "$POD_SNAPSHOT" | jq -r '.items[] | "Pod \(.metadata.name) -> Node: \(.spec.nodeName)"'
       fi
     else

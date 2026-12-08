@@ -101,6 +101,15 @@ inputs:
       live free resources are not reserved. Insufficient rack candidates wait within the job timeout.
     required: false
     default: ''
+  segment_policy:
+    description: >-
+      ICN segment placement for 810E: empty leaves placement unrestricted; same keeps all workers in one
+      automatically selected segment. No segment names are needed. Requires board-type=OAM-810E or
+      ZW-810E in node_selector and nodes with a segment label; mutually exclusive with rack_policy and
+      rack_count. Incompatible capacity waits within the existing timeout, without relaxing the policy.
+      The scheduler does not backtrack whole-gang same-segment placement.
+    required: false
+    default: ''
   container_options:
     description: >-
       Container runtime options (a YAML fragment, optionally multiline). Supported keys: privileged: true/false
@@ -177,6 +186,9 @@ outputs:
   task_racks:
     description: 'JSON array of icn-rack values per worker in rank order; empty unless rack_policy is set.'
     value: ${{ steps.submit.outputs.task_racks }}
+  task_segments:
+    description: 'JSON array of segment values per worker in rank order; empty unless segment_policy is set.'
+    value: ${{ steps.submit.outputs.task_segments }}
 
 runs:
   using: 'composite'
@@ -280,6 +292,7 @@ runs:
         INPUT_NODE_SELECTOR: ${{ inputs.node_selector }}
         INPUT_RACK_POLICY: ${{ inputs.rack_policy }}
         INPUT_RACK_COUNT: ${{ inputs.rack_count }}
+        INPUT_SEGMENT_POLICY: ${{ inputs.segment_policy }}
         INPUT_SOURCE_DIR: ${{ inputs.source_dir }}
         CONTAINER_OPTIONS: ${{ inputs.container_options }}
         SOURCE_STAGE_DIR: ${{ env.SOURCE_STAGE_DIR }}

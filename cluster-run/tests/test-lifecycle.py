@@ -56,6 +56,13 @@ def rack_node(name, rack):
                                     "allocatable": {"alibabacloud.com/ppu": "8"}}}
 
 
+def segment_node(name, segment):
+    return {"metadata": {"name": name, "labels": {
+                "board-type": "OAM-810E", "segment": segment}},
+            "spec": {}, "status": {"conditions": [{"type": "Ready", "status": "True"}],
+                                    "allocatable": {"alibabacloud.com/ppu": "16"}}}
+
+
 def fake_command(tool, args):
     root = Path(os.environ["LIFECYCLE_FIXTURE"])
     fixture = json.loads((root / "fixture.json").read_text())
@@ -1052,6 +1059,124 @@ class LifecycleTests(unittest.TestCase):
                 self.assertIn("timed out", text)
                 self.assertFalse(any(call["args"][0] in ("patch", "replace") for call in self.calls("kubectl")))
 
+    def test_segment_policy_generates_unpinned_job_scoped_constraints(self):
+        for policy in ("", "same"):
+            with self.subTest(policy=policy):
+                nodes = [segment_node(f"node-{i}", segment)
+                         for i, segment in enumerate(("SG-a", "SG-b", "SG-c"))]
+                self.configure([pod(i, scheduled=EPOCH) for i in range(3)], nodes=nodes)
+                rc, outputs, text = self.run_script(
+                    "submit.sh", INPUT_NNODES="3", INPUT_NODE_SELECTOR="board-type=OAM-810E",
+                    INPUT_SEGMENT_POLICY=policy)
+                self.assertEqual(rc, 0, text)
+                self.assertEqual(outputs["job_status"], "scheduled")
+                self.assertEqual(self.manifest("podgroup.yaml")["spec"]["minMember"], 3)
+                if policy:
+                    self.assertEqual(json.loads(outputs["task_segments"]), ["SG-a", "SG-b", "SG-c"])
+                else:
+                    self.assertEqual(outputs["task_segments"], "")
+                self.assertEqual(outputs["task_racks"], "")
+                selector = {"matchLabels": {"ppu-job": self.env["JOB_NAME"]}}
+                for index in range(3):
+                    spec = self.worker_manifest(index)["spec"]
+                    self.assertEqual(spec["nodeSelector"], {"board-type": "OAM-810E"})
+                    affinity = spec["affinity"]
+                    anti = affinity["podAntiAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+                    self.assertEqual(anti, [{"labelSelector": selector, "topologyKey": "kubernetes.io/hostname"}])
+                    if policy:
+                        terms = affinity["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
+                        self.assertEqual(terms, [{"matchExpressions": [{"key": "segment", "operator": "Exists"}]}])
+                        self.assertIn(f"Node: node-{index} (segment=SG-{chr(97 + index)})", text)
+                        self.assertEqual(affinity["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"],
+                                         [{"labelSelector": selector, "topologyKey": "segment"}])
+                    else:
+                        self.assertNotIn("nodeAffinity", affinity)
+                        self.assertNotIn("podAffinity", affinity)
+                        self.assertNotIn("segment=", text)
+                    self.assertNotIn("topologySpreadConstraints", spec)
+
+    def test_same_segment_policy_supports_a_single_worker(self):
+        for count in ("0", "1"):
+            with self.subTest(nnodes=count):
+                self.configure([pod(0, scheduled=EPOCH)], nodes=[segment_node("node-0", "SG-x")])
+                rc, outputs, text = self.run_script(
+                    "submit.sh", INPUT_NNODES=count, INPUT_SEGMENT_POLICY="same",
+                    INPUT_NODE_SELECTOR="board-type=OAM-810E")
+                self.assertEqual(rc, 0, text)
+                self.assertEqual(outputs["job_status"], "scheduled")
+                affinity = self.worker_manifest()["spec"]["affinity"]
+                self.assertEqual(set(affinity), {"nodeAffinity"})
+                self.assertIn("segment=SG-x", text)
+
+    def test_segment_policy_accepts_zw_810e_board_alias(self):
+        self.configure([pod(i, scheduled=EPOCH) for i in range(2)],
+                       nodes=[segment_node(f"node-{i}", "SG-x") for i in range(2)])
+        rc, outputs, text = self.run_script(
+            "submit.sh", INPUT_NNODES="2", INPUT_SEGMENT_POLICY="same",
+            INPUT_NODE_SELECTOR="board-type=ZW-810E")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(self.worker_manifest()["spec"]["nodeSelector"], {"board-type": "OAM-810E"})
+        self.assertEqual(json.loads(outputs["task_segments"]), ["SG-x", "SG-x"])
+
+    def test_segment_policy_constraints_are_preserved_in_master_mode(self):
+        self.configure([pod(i, scheduled=EPOCH) for i in range(2)],
+                       nodes=[segment_node(f"node-{i}", "SG-x") for i in range(2)])
+        rc, outputs, text = self.run_script(
+            "submit.sh", INPUT_NNODES="2", INPUT_SEGMENT_POLICY="same", INPUT_LAUNCH_MODE="master",
+            INPUT_NODE_SELECTOR="board-type=OAM-810E")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(outputs["job_status"], "scheduled")
+        _, secret = self.secret()
+        self.assertEqual(len(json.loads(secret["nodes.json"])), 2)
+        for index in range(2):
+            spec = self.worker_manifest(index)["spec"]
+            self.assertIn("nodeAffinity", spec["affinity"])
+            self.assertIn("podAntiAffinity", spec["affinity"])
+            self.assertIn("podAffinity", spec["affinity"])
+            self.assertNotIn("topologySpreadConstraints", spec)
+
+    def test_fixed_segment_selector_without_policy_is_preserved(self):
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, _, text = self.run_script("submit.sh", INPUT_NODE_SELECTOR="board-type=OAM-810E,segment=SG-x")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(self.worker_manifest()["spec"]["nodeSelector"],
+                         {"board-type": "OAM-810E", "segment": "SG-x"})
+        self.assertNotIn("affinity", self.worker_manifest()["spec"])
+
+    def test_submit_rejects_invalid_segment_policy_before_creation(self):
+        board = "board-type=OAM-810E"
+        cases = [("2", selector, "same", "board-type=OAM-810E") for selector in
+                 ("board-type=ZW-M890P", "nic-type=cx8", "")]
+        cases.append(("2", board + ",segment=SG23", "same", "cannot set segment"))
+        cases.extend(("2", board, policy, "segment_policy must be") for policy in
+                     ("spread", "auto", "SAME", " same", "same\nsame", "same\r", "same;exit 0"))
+        cases.append(("2", board, "same", "cannot be combined"))
+        for count, selector, policy, message in cases:
+            with self.subTest(nnodes=count, selector=selector, policy=policy):
+                before = len(self.calls("kubectl"))
+                self.configure([pod(i, scheduled=EPOCH) for i in range(2)])
+                env = {"INPUT_NNODES": count, "INPUT_NODE_SELECTOR": selector,
+                       "INPUT_SEGMENT_POLICY": policy}
+                if message == "cannot be combined":
+                    env.update(INPUT_RACK_POLICY="spread", INPUT_RACK_COUNT="2",
+                               INPUT_NODE_SELECTOR="board-type=ZW-M890P")
+                rc, _, text = self.run_script("submit.sh", **env)
+                self.assertNotEqual(rc, 0, text)
+                self.assertIn(message, text)
+                self.assertFalse(any(call["args"][0] in ("create", "delete")
+                                     for call in self.calls("kubectl")[before:]))
+
+    def test_segment_policy_preserves_timeout_for_unschedulable_gang(self):
+        self.configure([pod(0), pod(1)])
+        rc, outputs, text = self.run_script(
+            "submit.sh", INPUT_NNODES="2", INPUT_SEGMENT_POLICY="same",
+            INPUT_NODE_SELECTOR="board-type=OAM-810E")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(outputs["job_status"], "timeout")
+        self.assertEqual(self.manifest("podgroup.yaml")["spec"]["minMember"], 2)
+        self.assertIn("timed out", text)
+        self.assertFalse(any(call["args"][0] in ("patch", "replace") for call in self.calls("kubectl")))
+
     def test_each_node_default_and_explicit_modes_preserve_resource_counts(self):
         for mode in (None, "each-node"):
             with self.subTest(mode=mode):
@@ -1263,7 +1388,7 @@ class LifecycleTests(unittest.TestCase):
                                 for item in container["env"]))
             self.assertEqual(container["resources"]["limits"]["alibabacloud.com/ppu"], "8")
             self.assertEqual(container["resources"]["limits"]["cpu"], "88")
-            self.assertEqual(container["resources"]["limits"]["memory"], "896Gi")
+            self.assertEqual(container["resources"]["limits"]["memory"], "800Gi")
             mounts = {item["mountPath"]: item for item in container["volumeMounts"]}
             self.assertIn("/run/cluster-config", mounts)
             self.assertIs(mounts["/run/cluster-config"]["readOnly"], True)
@@ -1916,12 +2041,12 @@ class LifecycleTests(unittest.TestCase):
                     self.assertEqual(spec["nodeSelector"], {"board-type": expected_board, "pool": "fixture"})
                     resources = spec["containers"][0]["resources"]
                     self.assertEqual(resources["limits"]["cpu"], str(min(cards * 11, 176)))
-                    self.assertEqual(resources["limits"]["memory"], str(min(cards * 112, 1600)) + "Gi")
+                    self.assertEqual(resources["limits"]["memory"], str(min(cards * 100, 1600)) + "Gi")
                     for key in ("limits", "requests"):
                         self.assertEqual(resources[key]["alibabacloud.com/ppu"], str(cards))
 
     def test_810e_board_alias_preserves_explicit_limits(self):
-        for options, cpu, memory in (("cpus: 500m", "500m", "896Gi"),
+        for options, cpu, memory in (("cpus: 500m", "500m", "800Gi"),
                                      ("memory: 64Gi", "88", "64Gi"),
                                      ("cpus: 1.5\nmemory: 64Gi", "1.5", "64Gi")):
             with self.subTest(options=options):
