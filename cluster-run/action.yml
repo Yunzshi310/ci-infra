@@ -54,7 +54,7 @@ inputs:
     required: false
     default: ''
   host_volumes:
-    description: 'Host directory mounts in /host/path1:/container/path1,/host/path2:/container/path2 format (comma-separated; leave empty for no additional mounts). /nas_aisw and /mnt/wl_nas are mounted by default and need not be repeated; entries with the same container paths are skipped automatically.'
+    description: 'Host directory mounts in /host/path1:/container/path1[:ro|:rw],... format (comma-separated; optional mode defaults to rw; leave empty for no additional mounts). Storage policy: NAS roots (/nas_aisw, /mnt/wl_nas, /wl_nas) are always read-only and the run working directory /wl_nas/devops/<run_id>-<run_attempt> is read-write in both NAS views without declaration. Identical ro root declarations are skipped; root rw declarations, duplicates, traversal and overlaps with runtime or policy-owned mounts are rejected.'
     required: false
     default: ''
   extra_env:

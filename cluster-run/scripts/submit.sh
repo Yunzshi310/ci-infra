@@ -18,7 +18,7 @@ mkdir -p "$MANIFEST_DIR"
 
 log_info()  { echo "$*"; }
 log_warn()  { echo "[warn] $*"; }
-log_error() { echo "::error::$*"; }
+log_error() { echo "::error::$*" >&2; }
 
 set_output() {
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
@@ -169,7 +169,9 @@ case "$DMESG_POLICY" in
     ;;
 esac
 
-# Default NAS mounts, shared by the pod spec and host_volumes deduplication.
+# Default NAS root mounts, shared by the pod spec and host_volumes deduplication.
+# Policy: always read-only (readOnly + hostPath type Directory); write access is
+# granted only by the policy rw mounts below or explicit host_volumes :rw.
 # Entry format: "volumeName|containerMountPath|hostPath"
 DEFAULT_NAS_VOLUMES=(
   "nas-aisw|/nas_aisw|/nas_aisw"
@@ -206,6 +208,17 @@ fi
 
 RUN_ID="${GITHUB_RUN_ID:-0}"
 RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-1}"
+# Unified storage policy (no input knobs): NAS roots are read-only for every
+# job; the run-scoped working directory plus action-owned runtime directories
+# are the only default write mounts. Any other write access must be declared
+# explicitly through host_volumes with :rw.
+RUN_DIR_HOST="/wl_nas/devops/${RUN_ID}-${RUN_ATTEMPT}"
+# Subtrees owned by the action policy; caller mounts must not shadow them.
+POLICY_RESERVED_SUBTREES=(
+  "/mnt/wl_nas/devops/runtime/master" "/wl_nas/devops/runtime/master"
+  "/mnt/wl_nas/devops/dmesg" "/wl_nas/devops/dmesg"
+  "/mnt/wl_nas/devops/cache/openssh" "/wl_nas/devops/cache/openssh"
+)
 # Workflow display name and the first matrix value, recorded so the dashboard can
 # distinguish matrix rows that share the same job key. jq emits each as a JSON
 # string literal (already required by this action) so quotes, tabs and newlines
@@ -437,7 +450,9 @@ if [ -n "$CONTAINER_OPTIONS" ]; then
   HOST_NETWORK=$(_co_opt_value 'host_network'); HOST_NETWORK="${HOST_NETWORK:-false}"
   DNS_POLICY=$(_co_opt_value 'dns_policy')
   SHM_SIZE=$(_co_opt_value 'shm_size')
-  CAP_ADD=$(_co_opt_value 'cap_add')
+  # Take the whole value after the key: awk '{print $2}' would silently drop
+  # list tokens after a space (e.g. "SYS_PTRACE, sys_admin"), hiding capabilities.
+  CAP_ADD=$(printf '%s\n' "$CONTAINER_OPTIONS" | grep -i "^[[:space:]]*cap_add:" | head -1 | sed 's/^[^:]*:[[:space:]]*//' | tr -d "\"'" || true)
   CPUS=$(_co_opt_value 'cpus'); [ -z "$CPUS" ] && CPUS=$(_co_opt_value 'cpu')
   MEMORY=$(_co_opt_value 'memory')
 
@@ -576,6 +591,17 @@ if [ -n "$CAP_ADD" ]; then
       log_error "container_options: cap_add contains an invalid capability name '${_cap}' (e.g. SYS_PTRACE,IPC_LOCK)"
       exit 1
     fi
+    # Mount-administration capabilities would let a non-privileged worker remount
+    # the read-only NAS binds read-write; privileged workloads are an explicit,
+    # workflow-author-approved exit from the mount boundary instead.
+    if [ "$PRIVILEGED" != "true" ]; then
+      case "$_cap" in
+        SYS_ADMIN|CAP_SYS_ADMIN|ALL)
+          log_error "container_options: cap_add ${_cap} is incompatible with the read-only NAS mount policy for non-privileged workers"
+          exit 1
+          ;;
+      esac
+    fi
     CAP_ADD_ITEMS+="            - ${_cap}"$'\n'
   done
   CAP_ADD_ITEMS="${CAP_ADD_ITEMS%$'\n'}"
@@ -621,39 +647,194 @@ if [ -n "$DNS_POLICY" ]; then
   _append_pod_option "dnsPolicy: ${DNS_POLICY}"
 fi
 
+_canonicalize_mount_path() {
+  local _label=$1 _raw=$2
+  if [ -z "$_raw" ] || [[ ! "$_raw" =~ ^/ ]] || [[ "$_raw" =~ [[:cntrl:]] ]]; then
+    log_error "${_label}: invalid absolute path '${_raw}'"
+    exit 1
+  fi
+  local _old_ifs="$IFS" _seg
+  local _segs=() _out=()
+  IFS='/' read -ra _segs <<< "$_raw"
+  IFS="$_old_ifs"
+  for _seg in "${_segs[@]+"${_segs[@]}"}"; do
+    case "$_seg" in
+      ""|".") continue ;;
+      "..")
+        log_error "${_label}: invalid absolute path '${_raw}'"
+        exit 1
+        ;;
+      *) _out+=("$_seg") ;;
+    esac
+  done
+  if [ "${#_out[@]}" -eq 0 ]; then
+    log_error "${_label}: root mount path '/' is not allowed"
+    exit 1
+  fi
+  local _joined=""
+  for _seg in "${_out[@]}"; do
+    _joined+="/${_seg}"
+  done
+  printf '%s' "$_joined"
+}
+
+_paths_overlap() {
+  local _a=$1 _b=$2
+  [ "$_a" = "$_b" ] || [[ "$_a" == "$_b"/* ]] || [[ "$_b" == "$_a"/* ]]
+}
+
+_RESERVED_RUNTIME_MOUNTS=(
+  "/dev/shm"
+  "/run/cluster"
+  "/run/cluster-config"
+)
+
+_canon_source_mount=""
+_stage_tarball_dir=""
+if [ -n "$SOURCE_STAGE_DIR" ]; then
+  if [[ "$SOURCE_MOUNT_PATH" == /* ]]; then
+    _canon_source_mount=$(_canonicalize_mount_path "source_dir" "$SOURCE_MOUNT_PATH")
+    for _reserved in "${_RESERVED_RUNTIME_MOUNTS[@]}"; do
+      if _paths_overlap "$_canon_source_mount" "$_reserved"; then
+        log_error "source_dir '${_canon_source_mount}' overlaps runtime-owned mount '${_reserved}'"
+        exit 1
+      fi
+    done
+  elif [ -n "$HOST_VOLUMES" ]; then
+    log_error "source_dir must be an absolute path when source staging is combined with host_volumes (got '${SOURCE_MOUNT_PATH}')"
+    exit 1
+  fi
+  if [[ "$SOURCE_STAGE_DIR" == /wl_nas/* ]]; then
+    _stage_tarball_dir=$(_canonicalize_mount_path "SOURCE_STAGE_DIR parent" "$(dirname "/mnt/wl_nas/${SOURCE_STAGE_DIR#/wl_nas/}")")
+  elif [[ "$SOURCE_STAGE_DIR" == /* ]]; then
+    _stage_tarball_dir=$(_canonicalize_mount_path "SOURCE_STAGE_DIR parent" "$(dirname "$SOURCE_STAGE_DIR")")
+  fi
+fi
+
 HOST_VOLUME_MOUNTS=""
 HOST_VOLUME_DEFS=""
+_rw_container_paths="|"
 if [ -n "$HOST_VOLUMES" ]; then
   _vol_idx=0
+  _seen_container_paths="|"
   IFS=',' read -ra _vol_pairs <<< "$HOST_VOLUMES"
   for _pair in "${_vol_pairs[@]}"; do
+    _pair=$(printf '%s' "$_pair" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
     [ -z "$_pair" ] && continue
-    _host_path="${_pair%%:*}"
-    _container_path="${_pair#*:}"
-    if [ -z "$_host_path" ] || [ -z "$_container_path" ]; then
-      log_error "Invalid host_volumes format: '${_pair}'; expected /host/path:/container/path"
+    # A trailing empty mode segment (e.g. an empty env expansion) must fail
+    # validation instead of silently defaulting to rw.
+    case "$_pair" in
+      *:)
+        log_error "Invalid host_volumes format: '${_pair}'; empty mount mode segment"
+        exit 1
+        ;;
+    esac
+    IFS=':' read -ra _parts <<< "$_pair"
+    if [ "${#_parts[@]}" -lt 2 ] || [ "${#_parts[@]}" -gt 3 ]; then
+      log_error "Invalid host_volumes format: '${_pair}'; expected /host/path:/container/path[:ro|:rw]"
       exit 1
     fi
-    # Filter paths that duplicate default NAS mounts.
+    _host_path=$(_canonicalize_mount_path "host_volumes host path" "${_parts[0]}")
+    _container_path=$(_canonicalize_mount_path "host_volumes container path" "${_parts[1]}")
+    _vol_mode="${_parts[2]:-rw}"
+    _vol_mode=$(printf '%s' "$_vol_mode" | tr '[:upper:]' '[:lower:]')
+    case "$_vol_mode" in
+      ro|rw) ;;
+      *)
+        log_error "Invalid host_volumes mount mode in '${_pair}'; expected ro or rw"
+        exit 1
+        ;;
+    esac
+    # NAS roots are policy read-only: an identical ro declaration deduplicates,
+    # anything else at a root path (rw mode or different host) is rejected.
     _is_default=false
     for _def_entry in "${DEFAULT_NAS_VOLUMES[@]}"; do
-      _def_path="${_def_entry#*|}"; _def_path="${_def_path%%|*}"
-      if [ "$_container_path" = "$_def_path" ]; then
-        _is_default=true
-        break
+      IFS='|' read -r _def_name _def_cpath _def_hpath <<< "$_def_entry"
+      if [ "$_container_path" = "$_def_cpath" ]; then
+        if [ "$_host_path" = "$_def_hpath" ] && [ "$_vol_mode" = "ro" ]; then
+          _is_default=true
+          break
+        fi
+        log_error "host_volumes entry '${_pair}' conflicts with the read-only policy root ${_def_cpath}; roots cannot be remounted read-write"
+        exit 1
       fi
     done
     if [ "$_is_default" = true ]; then
-      log_warn "host_volumes entry '${_pair}' uses default mount path ${_container_path}; skipped to avoid duplication."
+      _seen_container_paths+="${_container_path}|"
+      log_warn "host_volumes entry '${_pair}' matches the read-only policy root ${_container_path}; skipped to avoid duplication."
       continue
     fi
+    # A rw mount whose HOST path is a NAS root (or an ancestor of one) would
+    # alias the whole root read-write at another destination; likewise rw
+    # aliases of action-owned policy directories are rejected.
+    if [ "$_vol_mode" = "rw" ]; then
+      for _def_entry in "${DEFAULT_NAS_VOLUMES[@]}"; do
+        IFS='|' read -r _def_name _def_cpath _def_hpath <<< "$_def_entry"
+        if [ "$_host_path" = "$_def_hpath" ] || [[ "$_def_hpath" == "$_host_path"/* ]]; then
+          log_error "host_volumes entry '${_pair}' would remount a read-only NAS root (or its ancestor) read-write at '${_container_path}'"
+          exit 1
+        fi
+      done
+      for _reserved in "${POLICY_RESERVED_SUBTREES[@]}"; do
+        if _paths_overlap "$_host_path" "$_reserved"; then
+          log_error "host_volumes entry '${_pair}' would alias an action-owned policy directory read-write at '${_container_path}'"
+          exit 1
+        fi
+      done
+      _rw_container_paths+="|${_container_path}"
+    fi
+    for _reserved in "${_RESERVED_RUNTIME_MOUNTS[@]}"; do
+      if _paths_overlap "$_container_path" "$_reserved"; then
+        log_error "host_volumes container path '${_container_path}' overlaps runtime-owned mount '${_reserved}'"
+        exit 1
+      fi
+    done
+    for _reserved in "${POLICY_RESERVED_SUBTREES[@]}"; do
+      if _paths_overlap "$_container_path" "$_reserved"; then
+        log_error "host_volumes container path '${_container_path}' overlaps action-owned policy mount '${_reserved}'"
+        exit 1
+      fi
+    done
+    # The run working directory is already mounted rw by policy in both views;
+    # a second mount at the same container path would be an invalid duplicate
+    # mountPath in the pod spec. Subpaths remain declarable.
+    case "$_container_path" in
+      "/mnt/wl_nas/devops/${RUN_ID}-${RUN_ATTEMPT}"|"/wl_nas/devops/${RUN_ID}-${RUN_ATTEMPT}")
+        log_error "host_volumes container path '${_container_path}' is already provided rw by the storage policy"
+        exit 1
+        ;;
+    esac
+    if [ -n "$_canon_source_mount" ] && _paths_overlap "$_container_path" "$_canon_source_mount"; then
+      log_error "host_volumes container path '${_container_path}' overlaps staged source path '${_canon_source_mount}'"
+      exit 1
+    fi
+    if [ -n "$_stage_tarball_dir" ] && _paths_overlap "$_container_path" "$_stage_tarball_dir"; then
+      log_error "host_volumes container path '${_container_path}' overlaps staged source directory '${_stage_tarball_dir}'"
+      exit 1
+    fi
+    case "$_seen_container_paths" in
+      *"|${_container_path}|"*)
+        log_error "host_volumes contains duplicate container path '${_container_path}'"
+        exit 1
+        ;;
+    esac
+    _seen_container_paths+="${_container_path}|"
     _vol_name="host-vol-${_vol_idx}"
+    _escaped_container_path=$(yaml_escape_value "$_container_path")
+    _escaped_host_path=$(yaml_escape_value "$_host_path")
     HOST_VOLUME_MOUNTS+="        - name: ${_vol_name}"$'\n'
-    HOST_VOLUME_MOUNTS+="          mountPath: ${_container_path}"$'\n'
+    HOST_VOLUME_MOUNTS+="          mountPath: \"${_escaped_container_path}\""$'\n'
+    if [ "$_vol_mode" = "ro" ]; then
+      HOST_VOLUME_MOUNTS+="          readOnly: true"$'\n'
+    fi
     HOST_VOLUME_DEFS+="    - name: ${_vol_name}"$'\n'
     HOST_VOLUME_DEFS+="      hostPath:"$'\n'
-    HOST_VOLUME_DEFS+="        path: ${_host_path}"$'\n'
-    HOST_VOLUME_DEFS+="        type: DirectoryOrCreate"$'\n'
+    HOST_VOLUME_DEFS+="        path: \"${_escaped_host_path}\""$'\n'
+    if [ "$_vol_mode" = "ro" ]; then
+      HOST_VOLUME_DEFS+="        type: Directory"$'\n'
+    else
+      HOST_VOLUME_DEFS+="        type: DirectoryOrCreate"$'\n'
+    fi
     _vol_idx=$(( _vol_idx + 1 ))
   done
   HOST_VOLUME_MOUNTS="${HOST_VOLUME_MOUNTS%$'\n'}"
@@ -661,6 +842,33 @@ if [ -n "$HOST_VOLUMES" ]; then
   log_info "Parsed host_volumes:"
   echo "${HOST_VOLUME_MOUNTS}" >&2
   echo "${HOST_VOLUME_DEFS}" >&2
+fi
+
+# A staged source_dir under a read-only NAS root cannot be extracted into;
+# allow container-local paths, the run working directory, or explicit rw mounts.
+if [ -n "$_canon_source_mount" ]; then
+  _dest_rw=false
+  case "$_canon_source_mount" in
+    "/mnt/wl_nas/devops/${RUN_ID}-${RUN_ATTEMPT}"/*|"/wl_nas/devops/${RUN_ID}-${RUN_ATTEMPT}"/*) _dest_rw=true ;;
+  esac
+  _old_ifs="$IFS"
+  IFS='|'
+  for _rw in $_rw_container_paths; do
+    [ -n "$_rw" ] || continue
+    if [ "$_canon_source_mount" = "$_rw" ] || [[ "$_canon_source_mount" == "$_rw"/* ]]; then
+      _dest_rw=true
+    fi
+  done
+  IFS="$_old_ifs"
+  if [ "$_dest_rw" = false ]; then
+    for _def_entry in "${DEFAULT_NAS_VOLUMES[@]}"; do
+      IFS='|' read -r _def_name _def_cpath _def_hpath <<< "$_def_entry"
+      if _paths_overlap "$_canon_source_mount" "$_def_cpath"; then
+        log_error "source_dir '${_canon_source_mount}' is under a read-only NAS root; use a container-local path, the run working directory, or an explicit :rw mount"
+        exit 1
+      fi
+    done
+  fi
 fi
 
 # --- Inject extraction of the source tarball from NAS ---
@@ -968,19 +1176,88 @@ ${RACK_NODE_MATCH_YAML}"
 fi
 
 # Generate NAS volumeMounts and volumes in the pod spec dynamically from DEFAULT_NAS_VOLUMES.
+# Policy: roots are read-only; the run working directory and action-owned
+# runtime directories below are the only default write mounts.
 DEFAULT_NAS_VOLUME_MOUNTS=""
 DEFAULT_NAS_VOLUME_DEFS=""
 for _def_entry in "${DEFAULT_NAS_VOLUMES[@]}"; do
   IFS='|' read -r _vname _mpath _hpath <<< "$_def_entry"
   DEFAULT_NAS_VOLUME_MOUNTS+="        - name: ${_vname}"$'\n'
   DEFAULT_NAS_VOLUME_MOUNTS+="          mountPath: ${_mpath}"$'\n'
+  DEFAULT_NAS_VOLUME_MOUNTS+="          readOnly: true"$'\n'
   DEFAULT_NAS_VOLUME_DEFS+="    - name: ${_vname}"$'\n'
   DEFAULT_NAS_VOLUME_DEFS+="      hostPath:"$'\n'
   DEFAULT_NAS_VOLUME_DEFS+="        path: ${_hpath}"$'\n'
+  # DirectoryOrCreate: nodes without the NAS mount point must still start the
+  # pod (empty ro dir); Directory would FailedMount them into ContainerCreating.
   DEFAULT_NAS_VOLUME_DEFS+="        type: DirectoryOrCreate"$'\n'
 done
 DEFAULT_NAS_VOLUME_MOUNTS="${DEFAULT_NAS_VOLUME_MOUNTS%$'\n'}"
 DEFAULT_NAS_VOLUME_DEFS="${DEFAULT_NAS_VOLUME_DEFS%$'\n'}"
+
+# Provision policy write directories on the runner side: kubelet-created
+# DirectoryOrCreate dirs would be root-owned 0755 and unwritable for non-root
+# workers. The runner has NAS write access; workers only get the mounts.
+_run_dir_preexisting=false
+[ -d "$RUN_DIR_HOST" ] && _run_dir_preexisting=true
+mkdir -p "$RUN_DIR_HOST" 2>/dev/null || {
+  log_error "Unable to create the run working directory on NAS"
+  exit 1
+}
+if [ "$_run_dir_preexisting" = false ]; then
+  chmod 0777 "$RUN_DIR_HOST" 2>/dev/null || log_warn "run working directory chmod skipped (non-owner)"
+fi
+[ -w "$RUN_DIR_HOST" ] || {
+  log_error "Run working directory exists but is not writable by the runner"
+  exit 1
+}
+# Best-effort: historical dmesg/runtime parents may be root-owned on NAS and
+# deny the runner mkdir/chmod; the in-pod collector/prepare-master then create
+# them as before (root workers), so provisioning must not block submission.
+if [ "$DMESG_POLICY" != "never" ]; then
+  _dmesg_host="/wl_nas/devops/dmesg/${RUN_ID}-${RUN_ATTEMPT}/${JOB_NAME}"
+  if ! { mkdir -p "$_dmesg_host" && chmod 0777 "$_dmesg_host"; } 2>/dev/null; then
+    log_warn "dmesg directory provisioning skipped (NAS DAC); collector creates it in-pod"
+  fi
+fi
+if [ "$MASTER_MULTI" = true ]; then
+  _runtime_host="/wl_nas/devops/runtime/master/${MASTER_JOB_ID}"
+  if ! { mkdir -p "$_runtime_host" && chmod 0777 "$_runtime_host"; } 2>/dev/null; then
+    log_warn "master runtime provisioning skipped (NAS DAC); prepare-master creates it runner-side"
+  fi
+fi
+
+POLICY_VOLUME_MOUNTS=""
+POLICY_VOLUME_DEFS=""
+_append_policy_mount() {
+  local _name=$1 _mpath=$2 _hpath=$3 _mode=$4 _type=${5:-}
+  POLICY_VOLUME_MOUNTS+="        - name: ${_name}"$'\n'
+  POLICY_VOLUME_MOUNTS+="          mountPath: ${_mpath}"$'\n'
+  if [ "$_mode" = ro ]; then
+    POLICY_VOLUME_MOUNTS+="          readOnly: true"$'\n'
+  fi
+  POLICY_VOLUME_DEFS+="    - name: ${_name}"$'\n'
+  POLICY_VOLUME_DEFS+="      hostPath:"$'\n'
+  POLICY_VOLUME_DEFS+="        path: ${_hpath}"$'\n'
+  if [ -z "$_type" ]; then
+    if [ "$_mode" = ro ]; then _type=Directory; else _type=DirectoryOrCreate; fi
+  fi
+  POLICY_VOLUME_DEFS+="        type: ${_type}"$'\n'
+}
+# Run-scoped working directory: default rw in both NAS views, no declaration needed.
+_append_policy_mount cluster-run-dir-mnt "/mnt/wl_nas/devops/${RUN_ID}-${RUN_ATTEMPT}" "$RUN_DIR_HOST" rw
+_append_policy_mount cluster-run-dir-direct "/wl_nas/devops/${RUN_ID}-${RUN_ATTEMPT}" "$RUN_DIR_HOST" rw
+if [ "$MASTER_MULTI" = true ]; then
+  _append_policy_mount cluster-master-runtime "/mnt/wl_nas/devops/runtime/master/${MASTER_JOB_ID}" "/wl_nas/devops/runtime/master/${MASTER_JOB_ID}" rw
+fi
+if [ "$DMESG_POLICY" != "never" ]; then
+  _append_policy_mount cluster-dmesg "$DMESG_DIR_IN_POD" "/wl_nas/devops/dmesg/${RUN_ID}-${RUN_ATTEMPT}/${JOB_NAME}" rw
+fi
+if [ "$LAUNCH_MODE" = "master" ]; then
+  _append_policy_mount cluster-ssh-cache /mnt/wl_nas/devops/cache/openssh /wl_nas/devops/cache/openssh ro DirectoryOrCreate
+fi
+POLICY_VOLUME_MOUNTS="${POLICY_VOLUME_MOUNTS%$'\n'}"
+POLICY_VOLUME_DEFS="${POLICY_VOLUME_DEFS%$'\n'}"
 
 MASTER_ADDR="${JOB_NAME}-worker-0.${JOB_NAME}.${NAMESPACE}.svc.cluster.local"
 [ "$SINGLE_MODE" = true ] && MASTER_ADDR="127.0.0.1"
@@ -1095,6 +1372,7 @@ ${SECURITY_CONTEXT_YAML}
         - name: dshm
           mountPath: /dev/shm
 ${DEFAULT_NAS_VOLUME_MOUNTS}
+${POLICY_VOLUME_MOUNTS}
 ${HOST_VOLUME_MOUNTS}
 ${MASTER_VOLUME_MOUNTS}
   volumes:
@@ -1103,6 +1381,7 @@ ${MASTER_VOLUME_MOUNTS}
         medium: Memory
         sizeLimit: ${SHM_SIZE_LIMIT}
 ${DEFAULT_NAS_VOLUME_DEFS}
+${POLICY_VOLUME_DEFS}
 ${HOST_VOLUME_DEFS}
 ${MASTER_VOLUME_DEFS}
 POD_EOF

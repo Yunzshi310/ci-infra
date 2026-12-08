@@ -538,7 +538,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          directory="$(mktemp -d "/wl_nas/devops/master-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-XXXXXXXX")"
+          mkdir -p "/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          chmod 0777 "/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" 2>/dev/null || true
+          directory="$(mktemp -d "/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/master-ci-XXXXXXXX")"
           printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT"
 
       - name: Launch two-node master lifecycle fixture
@@ -626,7 +628,7 @@ jobs:
           PROOF_DIR: ${{ steps.proof.outputs.directory }}
         run: |
           set -euo pipefail
-          prefix="/wl_nas/devops/master-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-"
+          prefix="/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/master-ci-"
           suffix="${PROOF_DIR#"$prefix"}"
           [[ "$suffix" =~ ^[a-zA-Z0-9]+$ ]]
           test "$PROOF_DIR" = "$prefix$suffix"
@@ -996,3 +998,71 @@ jobs:
               grep -q '\[cluster-run\] phase=monitor status=running elapsed_s=' "$runtime"
             fi
           done
+
+  mount-policy-check:
+    name: Verify storage mount policy on a real card
+    needs: checks
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    steps:
+      - name: Fetch this revision
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Launch mount policy probe workload
+        id: policy
+        uses: $/cluster-run
+        with:
+          image: ${{ env.WORKER_IMAGE }}
+          namespace: ${{ env.TEST_NAMESPACE }}
+          nnodes: 0
+          nproc_per_node: 1
+          node_selector: board-type=ZW-M890P
+          timeout_minutes: 10
+          host_volumes: /nas_aisw/vllmci_dgcache/.ci-mount-policy-${{ github.run_id }}-${{ github.run_attempt }}:/nas_aisw/vllmci_dgcache/.ci-mount-policy-${{ github.run_id }}-${{ github.run_attempt }}:rw,/nas_aisw/datasets:/mnt/datasets-ro:ro
+          extra_env: CI_RUN_ID=${{ github.run_id }},CI_RUN_ATTEMPT=${{ github.run_attempt }}
+          command: |
+            set -euo pipefail
+            run_dir="/mnt/wl_nas/devops/${CI_RUN_ID}-${CI_RUN_ATTEMPT}"
+            touch "$run_dir/.policy-probe"
+            rm -f "$run_dir/.policy-probe"
+            touch "/wl_nas/devops/${CI_RUN_ID}-${CI_RUN_ATTEMPT}/.policy-probe"
+            rm -f "/wl_nas/devops/${CI_RUN_ID}-${CI_RUN_ATTEMPT}/.policy-probe"
+            test -d /nas_aisw
+            if touch /nas_aisw/.ci-policy-probe 2>/tmp/ro-probe-err; then
+              echo "nas_aisw root unexpectedly writable"
+              exit 1
+            fi
+            grep -q 'Read-only file system' /tmp/ro-probe-err
+            test -d /mnt/wl_nas/devops/github
+            if touch /mnt/wl_nas/devops/github/.ci-policy-probe 2>/tmp/ro-probe-err; then
+              echo "undeclared shared directory unexpectedly writable"
+              exit 1
+            fi
+            grep -q 'Read-only file system' /tmp/ro-probe-err
+            test -d /nas_aisw/datasets
+            if touch /mnt/datasets-ro/.ci-policy-probe 2>/tmp/ro-probe-err; then
+              echo "explicit ro mount unexpectedly writable"
+              exit 1
+            fi
+            grep -q 'Read-only file system' /tmp/ro-probe-err
+            cache_dir="/nas_aisw/vllmci_dgcache/.ci-mount-policy-${CI_RUN_ID}-${CI_RUN_ATTEMPT}"
+            touch "$cache_dir/probe"
+            rm -f "$cache_dir/probe"
+            find "$cache_dir" -mindepth 1 -delete
+            ppu-smi
+
+      - name: Assert policy probe result
+        if: always() && steps.policy.outputs.job_name != ''
+        shell: bash
+        env:
+          REPORTED_STATUS: ${{ steps.policy.outputs.job_status }}
+          REPORTED_NAME: ${{ steps.policy.outputs.job_name }}
+        run: |
+          set -euo pipefail
+          [ "$REPORTED_STATUS" = succeeded ]
+          pods="$(kubectl get pods -n "$TEST_NAMESPACE" -l "ppu-job=$REPORTED_NAME" -o name)"
+          test -z "$pods"

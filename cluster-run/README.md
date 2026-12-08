@@ -114,7 +114,7 @@ that name. Existing destinations are kept as-is, while missing paths are warning
 | `namespace` | no | `default` | Kubernetes namespace |
 | `timeout_minutes` | no | `60` | Combined scheduling and execution limit; when `execution_timeout_minutes` is set, bounds Pending scheduling time |
 | `execution_timeout_minutes` | no | | Optional post-scheduling execution limit after all Pods reach `PodScheduled` |
-| `host_volumes` | no | | `/host/a:/ctr/a,/host/b:/ctr/b`; NAS mounts are added by default |
+| `host_volumes` | no | | `/host/a:/ctr/a[:ro\|:rw],...`; explicit extra mounts, see storage policy below |
 | `extra_env` | no | | `KEY1=VAL1,KEY2=VAL2` |
 | `master_port` | no | `29500` | Rendezvous port |
 | `cleanup_policy` | no | `always` | Accepted but not applied; resource removal is unconditional |
@@ -132,6 +132,39 @@ Changing `cleanup_policy` cannot keep pods or other job resources, which are rem
 for all terminal states. The current implementation treats `on_failure` exactly like
 `always`: kernel logs also remain on NAS after successful execution, not just after
 an error, deadline or cancellation.
+
+### Storage mount policy
+
+Worker pods mount shared storage under a fixed least-privilege policy; there is no
+input to widen it:
+
+| Mount | Mode | Provided |
+|---|---|---|
+| `/nas_aisw`, `/mnt/wl_nas`, `/wl_nas` roots | read-only | always |
+| `/mnt/wl_nas/devops/<run_id>-<run_attempt>/` and `/wl_nas/devops/<run_id>-<run_attempt>/` | read-write | always (run-scoped working directory) |
+| `/mnt/wl_nas/devops/runtime/master/<job-id>/` | read-write | multi-node `master` mode |
+| `/mnt/wl_nas/devops/dmesg/<run_id>-<run_attempt>/<job_name>/` | read-write | `dmesg_policy != never` |
+| `/mnt/wl_nas/devops/cache/openssh/` | read-only | `master` mode (cache hits still work; backfill degrades) |
+| anything else | `:ro` / `:rw` per declaration | explicit `host_volumes` entry |
+
+Root mounts use `hostPath.type: DirectoryOrCreate` so nodes without a NAS mount
+point still start the pod (an empty read-only directory); explicit `:ro`
+declarations use `Directory` and require the source to exist.
+
+The policy binds non-privileged workers. `container_options.privileged: true` is an
+explicit, workflow-author-approved exit from the mount boundary (privileged containers
+can remount binds); for non-privileged workers `cap_add` rejects `SYS_ADMIN`,
+`CAP_SYS_ADMIN` and `ALL` after normalization.
+
+`host_volumes` accepts `/host/path:/container/path[:ro|:rw]` (mode defaults to `rw`,
+case-insensitive). Read-only mounts use `hostPath.type: Directory` (the directory must
+exist); read-write mounts use `DirectoryOrCreate`. Declarations are validated before
+any Kubernetes resource is created: absolute normalized paths only, no duplicate
+container paths, no overlap with runtime-owned mounts (`/dev/shm`, `/run/cluster*`),
+action-owned policy subtrees (master runtime, dmesg, openssh cache) or the staged
+source directory. NAS roots cannot be remounted read-write; an identical `:ro` root
+declaration is deduplicated. Source staging extraction reads the tarball through the
+read-only `/mnt/wl_nas` root, so no extra mount is needed for it.
 
 ### `log_dir`
 
