@@ -986,6 +986,10 @@ MASTER_ADDR="${JOB_NAME}-worker-0.${JOB_NAME}.${NAMESPACE}.svc.cluster.local"
 [ "$SINGLE_MODE" = true ] && MASTER_ADDR="127.0.0.1"
 
 # --- Create N Pods in a loop ---
+# Invalidate snapshots from any earlier submission using this job directory.
+if [ -n "${INPUT_LOG_DIR:-}" ]; then
+  bash "$_guard_script_dir/report-job.sh" --snapshot-clear 2>/dev/null || true
+fi
 # Mark submission before the first create attempt so a mid-loop failure
 # still snapshots the workers that were already created.
 WORKERS_SUBMITTED=true

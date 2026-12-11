@@ -90,10 +90,9 @@ POD_SELECTOR="ppu-job=$JOB_NAME"
 # Apply a single time limit to cluster cleanup and keep a final force-delete allowance.
 CLEANUP_TIMEOUT=60
 FORCE_RESERVE=10
-CLEANUP_START=$(date +%s)
-CLEANUP_DEADLINE=$((CLEANUP_START + CLEANUP_TIMEOUT))
 CLEANUP_CONFIRMED=true
 PODS_CONFIRMED=false
+SNAPSHOT_TIMEOUT="${SNAPSHOT_TIMEOUT:-12}"
 
 kube_request() {
   local reserve=$1 remaining request_seconds
@@ -106,95 +105,14 @@ kube_request() {
     kubectl "$@"
 }
 
-snapshot_kube_request() {
-  local remaining
-  remaining=$((CLEANUP_DEADLINE - $(date +%s) - FORCE_RESERVE))
-  [ "$remaining" -gt 0 ] || return 1
-  [ "$remaining" -le 5 ] || remaining=5
-  timeout --signal=KILL "${remaining}s" kubectl "$@"
-}
-
-snapshot_dir_is_safe() {
-  local _prefix="" _rest="${1#/}/"
-  while [ -n "$_rest" ]; do
-    _prefix="${_prefix}/${_rest%%/*}"
-    _rest="${_rest#*/}"
-    [ ! -L "$_prefix" ] || return 1
-    if [ -e "$_prefix" ] && [ ! -d "$_prefix" ]; then
-      return 1
-    fi
-  done
-}
-
-write_snapshot_json() {
-  local _template=$1 _dest=$2 _json=$3 _tmp
-  _tmp=$(mktemp "$_template") || return 1
-  if printf '%s\n' "$_json" > "$_tmp" && chmod 0600 "$_tmp" \
-    && [ ! -L "$_dest" ] && [ ! -d "$_dest" ] && mv -f -- "$_tmp" "$_dest"; then
-    return 0
-  fi
-  rm -f -- "$_tmp"
-  return 1
-}
-
 # The runner's exec stream can drop before report-job.sh publishes its snapshots.
 capture_pre_cleanup_pod_snapshot() {
   [ -n "${INPUT_LOG_DIR:-}" ] || return 0
-  case "$JOB_NAME" in ''|.|..|*[!A-Za-z0-9._-]*) return 0 ;; esac
-  command -v jq >/dev/null 2>&1 && command -v kubectl >/dev/null 2>&1 || return 0
-  local _clean_log_dir="$INPUT_LOG_DIR" _snap_dir _main_snapshot
-  case "$_clean_log_dir" in /*) ;; *) return 0 ;; esac
-  while [ "$_clean_log_dir" != / ] && [ "$_clean_log_dir" != "${_clean_log_dir%/}" ]; do
-    _clean_log_dir="${_clean_log_dir%/}"
-  done
-  case "${_clean_log_dir}/" in *[[:cntrl:]]*|*/./*|*/../*|*//*) return 0 ;; esac
-  _snap_dir="${_clean_log_dir}/${JOB_NAME}"
-  _main_snapshot="$_snap_dir/pod-status.json"
-  snapshot_dir_is_safe "$_snap_dir" || return 0
-  if [ ! -L "$_main_snapshot" ] && [ -f "$_main_snapshot" ]; then return 0; fi
-
-  (
-    umask 077
-    # with-log-dir.sh can run cleanup even when it rejects the private log path.
-    if [ -n "${GITHUB_WORKSPACE:-}" ]; then
-      _workspace=$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P) || _workspace="$GITHUB_WORKSPACE"
-      case "$_snap_dir/" in "${_workspace%/}/"*) exit 0 ;; esac
-    fi
-
-    _pods=$(snapshot_kube_request get pods -n "$NAMESPACE" -l "$POD_SELECTOR" -o json) || exit 0
-    _pods=$(jq -c '.items[]' <<< "$_pods") || exit 0
-    [ -n "$_pods" ] || exit 0
-
-    snapshot_dir_is_safe "$_snap_dir" || exit 0
-    mkdir -p -- "$_snap_dir" || exit 0
-    [ ! -L "$_snap_dir" ] && [ -d "$_snap_dir" ] || exit 0
-    # Reporting may have finished while the API request was in flight.
-    if [ ! -L "$_main_snapshot" ] && [ -f "$_main_snapshot" ]; then exit 0; fi
-    rm -f -- "$_main_snapshot" "$_snap_dir"/pod-status-worker-*.json "$_snap_dir/pod-events.json" || true
-
-    while IFS= read -r _pod; do
-      if _summary=$(jq -c '{pod: .metadata.name, node: .spec.nodeName, phase: .status.phase,
-        pod_reason: .status.reason, deleting: (.metadata.deletionTimestamp != null),
-        containers: ((.status.containerStatuses // []) | map({name, waiting_reason: .state.waiting.reason,
-          termination: (.state.terminated | if . == null then null else {reason, exit_code: .exitCode, signal} end)}))}' <<< "$_pod"); then
-        log_info "Pre-deletion pod snapshot (report-job snapshot missing): ${_summary}"
-      fi
-      _name=$(jq -r '.metadata.name // empty' <<< "$_pod") || continue
-      _idx="${_name##*-worker-}"
-      [ "$_idx" != "$_name" ] || continue
-      case "$_idx" in ''|*[!0-9]*) continue ;; esac
-      write_snapshot_json "$_snap_dir/.pod-status.XXXXXX" "$_snap_dir/pod-status-worker-${_idx}.json" "$_pod" || continue
-      if [ "$_idx" = 0 ]; then
-        write_snapshot_json "$_snap_dir/.pod-status.XXXXXX" "$_main_snapshot" "$_pod" || true
-      fi
-    done <<< "$_pods"
-
-    _events=$(snapshot_kube_request get events -n "$NAMESPACE" -o json) || exit 0
-    _events=$(jq -ce --arg job "$JOB_NAME" '[.items[] | select((.involvedObject.name // "") | startswith($job))]
-      | sort_by(.lastTimestamp // .eventTime // .metadata.creationTimestamp // "") | .[-20:] | select(length > 0)' <<< "$_events") || exit 0
-    snapshot_dir_is_safe "$_snap_dir" && [ -d "$_snap_dir" ] || exit 0
-    write_snapshot_json "$_snap_dir/.pod-events.XXXXXX" "$_snap_dir/pod-events.json" "$_events"
-  ) 2>/dev/null || true
+  # A zero duration would disable timeout entirely.
+  if ! [[ "$SNAPSHOT_TIMEOUT" =~ ^[0-9]+([.][0-9]+)?$ && "$SNAPSHOT_TIMEOUT" =~ [1-9] ]]; then
+    SNAPSHOT_TIMEOUT=12
+  fi
+  bash "$_guard_script_dir/report-job.sh" --snapshot-capture "$SNAPSHOT_TIMEOUT" "$NAMESPACE" 2>/dev/null
 }
 
 cleanup_sleep() {
@@ -234,7 +152,9 @@ kube_delete_retry() {
   return 1
 }
 
-capture_pre_cleanup_pod_snapshot
+capture_pre_cleanup_pod_snapshot || true
+CLEANUP_START=$(date +%s)
+CLEANUP_DEADLINE=$((CLEANUP_START + CLEANUP_TIMEOUT))
 log_info "Deleting pods: $JOB_NAME (namespace=$NAMESPACE)"
 PENDING_RESOURCES=(pods)
 

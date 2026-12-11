@@ -1,6 +1,224 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Share the snapshot filesystem operations with submit and cleanup. In capture
+# mode the outer timeout bounds even directory traversal, parsing and writes.
+pod_snapshot() {
+  local mode=$1 budget=$2 namespace=${3:-}
+  timeout --signal=KILL "${budget}s" python3 -I -B -c '
+import json
+import os
+import re
+import secrets
+import stat
+import subprocess
+import sys
+import time
+
+mode, budget, log_dir, job, run_id, attempt, namespace = sys.argv[1:]
+deadline = time.monotonic() + float(budget)
+stamp = f"{run_id}:{attempt}".encode() if run_id else None
+status_file = "pod-status.json"
+events_file = "pod-events.json"
+stamp_file = ".pod-snapshot-stamp"
+
+
+def open_snapshot_dir(create):
+    parts = log_dir.rstrip("/").split("/")
+    if (parts[0] or len(parts) < 2 or any(p in ("", ".", "..") for p in parts[1:])
+            or any(ord(c) < 32 or ord(c) == 127 for c in log_dir)):
+        raise ValueError("unsafe log directory")
+    if job in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._-]+", job):
+        raise ValueError("unsafe job name")
+    # Normalize only the system aliases on macOS, not symlinks in the
+    # caller-provided log path. Every hop below is opened without following links.
+    if sys.platform == "darwin" and parts[1] in ("tmp", "var"):
+        parts.insert(1, "private")
+    parts.append(job)
+    workspace = os.environ.get("GITHUB_WORKSPACE")
+    if workspace:
+        workspace = os.path.realpath(workspace)
+        if os.path.commonpath((workspace, "/".join(parts))) == workspace:
+            raise ValueError("snapshot directory inside workspace")
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    dfd = os.open("/", flags)
+    try:
+        for part in parts[1:]:
+            try:
+                child = os.open(part, flags, dir_fd=dfd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, mode=0o700, dir_fd=dfd)
+                except FileExistsError:
+                    pass
+                child = os.open(part, flags, dir_fd=dfd)
+            os.close(dfd)
+            dfd = child
+        if not stat.S_ISDIR(os.fstat(dfd).st_mode):
+            raise ValueError("not a snapshot directory")
+        return dfd
+    except BaseException:
+        os.close(dfd)
+        raise
+
+
+def unlink(dfd, name):
+    try:
+        os.unlink(name, dir_fd=dfd)
+    except FileNotFoundError:
+        pass
+
+
+def clear(dfd):
+    for name in (stamp_file, events_file, status_file):
+        unlink(dfd, name)
+    for name in os.listdir(dfd):
+        if name.startswith("pod-status-worker-") and name.endswith(".json"):
+            unlink(dfd, name)
+
+
+def write(dfd, name, data):
+    tmp = ".pod-snapshot-" + secrets.token_hex(16)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    fd = os.open(tmp, flags, 0o600, dir_fd=dfd)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            os.fchmod(out.fileno(), 0o600)
+            out.write(data)
+        os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+    except BaseException:
+        unlink(dfd, tmp)
+        raise
+
+
+def write_json(dfd, name, data):
+    write(dfd, name, (json.dumps(data, separators=(",", ":")) + "\n").encode())
+
+
+def is_current(dfd):
+    try:
+        def regular(name):
+            return stat.S_ISREG(os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mode)
+
+        if not regular(status_file):
+            return False
+        if stamp is None:
+            return True
+        if not regular(stamp_file):
+            return False
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(stamp_file, flags, dir_fd=dfd), "rb") as f:
+            return stat.S_ISREG(os.fstat(f.fileno()).st_mode) and f.read(len(stamp) + 1) == stamp
+    except OSError:
+        return False
+
+
+def pod_summary(pod):
+    metadata = pod.get("metadata") or {}
+    status = pod.get("status") or {}
+    containers = []
+    for container in status.get("containerStatuses") or []:
+        state = container.get("state") or {}
+        terminated = state.get("terminated")
+        containers.append({"name": container.get("name"),
+                           "waiting_reason": (state.get("waiting") or {}).get("reason"),
+                           "termination": None if terminated is None else {
+                               "reason": terminated.get("reason"), "exit_code": terminated.get("exitCode"),
+                               "signal": terminated.get("signal")}})
+    return {"pod": metadata.get("name"), "node": (pod.get("spec") or {}).get("nodeName"),
+            "phase": status.get("phase"), "pod_reason": status.get("reason"),
+            "deleting": metadata.get("deletionTimestamp") is not None, "containers": containers}
+
+
+def publish_pods(dfd, pods):
+    worker_zero = None
+    published = False
+    for pod in pods:
+        name = (pod.get("metadata") or {}).get("name") or ""
+        if mode == "capture":
+            print("[cleanup] Pre-deletion pod snapshot (report-job snapshot missing): "
+                  + json.dumps(pod_summary(pod), separators=(",", ":")), flush=True)
+        worker = re.search(r"-worker-([0-9]+)\Z", name)
+        if worker:
+            index = worker[1]
+            write_json(dfd, f"pod-status-worker-{index}.json", pod)
+            published = True
+            if index == "0":
+                worker_zero = pod
+    if published and stamp is not None:
+        write(dfd, stamp_file, stamp)
+    # Publish the canonical snapshot last so it never marks a partial report.
+    if worker_zero is not None:
+        write_json(dfd, status_file, worker_zero)
+
+
+def kube_items(resource, *options):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    try:
+        # Keep kubectl in the outer timeout process group too, so it cannot
+        # outlive the total capture budget while its per-request timer runs.
+        data = subprocess.check_output(["timeout", "--signal=KILL", "--foreground", f"{min(5, remaining)}s",
+                                        "kubectl", "get", resource, "-n", namespace, *options, "-o", "json"])
+        items = json.loads(data)["items"]
+        return items if isinstance(items, list) else None
+    except (subprocess.CalledProcessError, OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def publish_events(dfd, events, pods):
+    names = {(pod.get("metadata") or {}).get("name") for pod in pods}
+    names.update((job, f"{job}-ssh"))
+    worker_name = re.compile(rf"{re.escape(job)}-worker-\d+")
+    matched = []
+    for event in events:
+        name = (event.get("involvedObject") or {}).get("name")
+        if isinstance(name, str) and (name in names or worker_name.fullmatch(name)):
+            matched.append(event)
+    matched.sort(key=lambda e: e.get("lastTimestamp") or e.get("eventTime")
+                 or (e.get("metadata") or {}).get("creationTimestamp") or "")
+    write_json(dfd, events_file, matched[-20:])
+
+
+def snapshot():
+    dfd = open_snapshot_dir(create=mode != "clear")
+    try:
+        if mode == "clear":
+            clear(dfd)
+            return
+        if mode == "capture":
+            if is_current(dfd):
+                return
+            pods = kube_items("pods", "-l", f"ppu-job={job}")
+            # Reporting may have completed during the request. Recheck on the
+            # same directory descriptor, not by reopening the log path.
+            if pods is None or is_current(dfd):
+                return
+        else:
+            pods = json.load(sys.stdin)["items"]
+        clear(dfd)
+        publish_pods(dfd, pods)
+        if mode == "capture":
+            events = kube_items("events")
+            if events is not None:
+                publish_events(dfd, events, pods)
+    finally:
+        os.close(dfd)
+
+
+snapshot()
+' "$mode" "$budget" "$INPUT_LOG_DIR" "$JOB_NAME" "${GITHUB_RUN_ID:-}" "${GITHUB_RUN_ATTEMPT:-}" "$namespace"
+}
+
+case "${1:-}" in
+  --snapshot-clear) pod_snapshot clear 12; exit ;;
+  --snapshot-capture) pod_snapshot capture "$2" "$3"; exit ;;
+esac
+
 set_output() {
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
     # In log_dir mode fd 3 is the unredirected console: mask internal handoff
@@ -48,40 +266,7 @@ fi
 # Best-effort pre-deletion worker Pod snapshots for log_dir consumers (imageID
 # provenance checks, OOM/eviction triage). Never blocks reporting or cleanup.
 if [ -n "${INPUT_LOG_DIR:-}" ]; then
-  (
-    umask 077
-    _snap_dir="${INPUT_LOG_DIR%/}/${JOB_NAME}"
-    mkdir -p -- "$_snap_dir" 2>/dev/null || exit 0
-    [ -L "$_snap_dir" ] && exit 0
-    # Clear the previous invocation's snapshots so stale provenance cannot
-    # survive a re-invocation with fewer or no workers.
-    for _old in "$_snap_dir"/pod-status.json "$_snap_dir"/pod-status-worker-*.json; do
-      [ -e "$_old" ] || [ -L "$_old" ] || continue
-      rm -f -- "$_old" 2>/dev/null || true
-    done
-    printf '%s' "$POD_SNAPSHOT" | jq -r '.items[].metadata.name // empty' 2>/dev/null |
-    while IFS= read -r _name; do
-      _idx="${_name##*-worker-}"
-      case "$_idx" in ''|*[!0-9]*) continue ;; esac
-      # Fresh temp files avoid following symlinks/FIFOs at the target path and
-      # guarantee 0600 regardless of any pre-existing file mode.
-      _tmp="$(mktemp "$_snap_dir/.pod-status.XXXXXX" 2>/dev/null)" || continue
-      if printf '%s' "$POD_SNAPSHOT" | jq --arg n "$_name" '.items[] | select(.metadata.name == $n)' > "$_tmp" 2>/dev/null; then
-        chmod 0600 "$_tmp" 2>/dev/null || true
-        mv -f -- "$_tmp" "$_snap_dir/pod-status-worker-${_idx}.json" 2>/dev/null || rm -f -- "$_tmp" 2>/dev/null || true
-        if [ "$_idx" = 0 ]; then
-          _tmp0="$(mktemp "$_snap_dir/.pod-status.XXXXXX" 2>/dev/null)" || continue
-          if cp -- "$_snap_dir/pod-status-worker-0.json" "$_tmp0" 2>/dev/null; then
-            mv -f -- "$_tmp0" "$_snap_dir/pod-status.json" 2>/dev/null || rm -f -- "$_tmp0" 2>/dev/null || true
-          else
-            rm -f -- "$_tmp0" 2>/dev/null || true
-          fi
-        fi
-      else
-        rm -f -- "$_tmp" 2>/dev/null || true
-      fi
-    done
-  ) || true
+  printf '%s' "$POD_SNAPSHOT" | pod_snapshot publish 12 2>/dev/null || true
 fi
 
 QUEUE_START_EPOCH=0

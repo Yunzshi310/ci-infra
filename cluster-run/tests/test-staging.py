@@ -36,12 +36,32 @@ def fake_command(tool, args):
     fixture = json.loads((root / "fixture.json").read_text())
     with (root / "calls.jsonl").open("a") as calls:
         calls.write(json.dumps({"tool": tool, "args": args}) + "\n")
+    hang = fixture.get("hang_snapshot")
+    if ((tool == "python3" and hang == "python3") or (tool == "kubectl" and args[0] == "get"
+            and args[1] == hang and args[-2:] == ["-o", "json"])):
+        (root / "snapshot-started").touch()
+        time.sleep(8)
+        (root / "snapshot-finished").touch()
     if tool == "tar":
         if fixture.get("tar_status"):
             return fixture["tar_status"]
         return subprocess.run([os.environ["STAGING_REAL_TAR"], *args]).returncode
     if tool == "timeout":
-        return subprocess.run(args[2:], env={**os.environ, "STAGING_API_TIMEOUT": args[1]}).returncode
+        foreground = args[1] == "--foreground"
+        duration = 2 if foreground else 1
+        with subprocess.Popen(args[duration + 1:], start_new_session=not foreground,
+                              env={**os.environ, "STAGING_API_TIMEOUT": args[duration]}) as child:
+            try:
+                return child.wait(timeout=float(args[duration].removesuffix("s")) or None)
+            except subprocess.TimeoutExpired:
+                try:
+                    if foreground:
+                        child.kill()
+                    else:
+                        os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                return 137
     if tool == "kubectl":
         if any(arg.startswith("--request-timeout=") for arg in args):
             raise ValueError("Request timeout overrides break in-cluster configuration")
@@ -62,6 +82,10 @@ def fake_command(tool, args):
             denied = fixture.get("denied_secret_verb") == args[2]
             print("no" if denied else "yes")
             return int(denied)
+        if args[:2] == ["create", "-f"] and fixture.get("inspect_submit"):
+            snap_dir = Path(os.environ["INPUT_LOG_DIR"]) / os.environ["JOB_NAME"]
+            (root / "snapshots-at-create.json").write_text(json.dumps(sorted(p.name for p in snap_dir.iterdir())))
+            return 23  # Stop submit at the first pod create attempt.
         if args[0] == "delete":
             return 0
         if args[0] == "get" and args[1] in ("svc", "podgroups.scheduling.x-k8s.io", "secret", "secrets"):
@@ -70,6 +94,10 @@ def fake_command(tool, args):
             return fixture.get("resource_query_status", 0)
         if args[:2] == ["get", "pods"]:
             if args[-2:] == ["-o", "json"] and "pods_json" in fixture:
+                if fixture.get("swap_snapshot_dir"):
+                    snap_dir = Path(os.environ["INPUT_LOG_DIR"]) / os.environ["JOB_NAME"]
+                    snap_dir.rename(root / "pinned-log-dir")
+                    snap_dir.symlink_to(root / "outside", target_is_directory=True)
                 print(json.dumps({"items": fixture["pods_json"]}))
                 return fixture.get("pods_json_status", 0)
             print(fixture.get("pods", ""), end="")
@@ -119,7 +147,7 @@ class StagingTests(unittest.TestCase):
         (self.root / "fixture.json").write_text("{}")
         self.env = {key: value for key, value in os.environ.items()
                     if not key.startswith(("INPUT_", "GITHUB_", "JOB_", "GIT_"))
-                    and key not in ("BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "TAR_OPTIONS")}
+                    and key not in ("BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "TAR_OPTIONS", "SNAPSHOT_TIMEOUT")}
         self.env.update(
             HOME=str(self.home), PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
             STAGING_FIXTURE=str(self.root), STAGING_REAL_TAR=str(self.tar),
@@ -1094,6 +1122,8 @@ class StagingTests(unittest.TestCase):
         stale_dir = log_dir / "fixture-job"
         stale_dir.mkdir(parents=True)
         (stale_dir / "pod-status-worker-5.json").write_text('{"stale":true}')
+        (stale_dir / "pod-events.json").write_text('[{"stale":true}]')
+        (stale_dir / ".pod-snapshot-stamp").write_text("old-run:1")
         outside = self.root / "outside-target.json"
         outside.write_text('{"outside":true}')
         (stale_dir / "pod-status-worker-0.json").symlink_to(outside)
@@ -1114,6 +1144,10 @@ class StagingTests(unittest.TestCase):
         self.assertIn("task_pods=fixture-job-worker-0,fixture-job-worker-1", out_file.read_text())
         self.assertFalse((stale_dir / "pod-status-worker-5.json").exists())
         self.assertFalse((stale_dir / "pod-status-worker-0.json").is_symlink())
+        self.assertFalse((stale_dir / "pod-events.json").exists())
+        stamp = snap_dir / ".pod-snapshot-stamp"
+        self.assertEqual(stamp.read_text(), "1234:1")
+        self.assertEqual(stamp.stat().st_mode & 0o777, 0o600)
         self.assertEqual(outside.read_text(), '{"outside":true}')
         # Empty snapshot (workers never submitted) must not fail or write files.
         env = dict(env, WORKERS_SUBMITTED="false", INPUT_LOG_DIR=str(resolved_root / "snap-empty"))
@@ -1122,7 +1156,7 @@ class StagingTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse((resolved_root / "snap-empty" / "fixture-job" / "pod-status.json").exists())
 
-    def cleanup_requests_before_delete(self, **extra_env):
+    def cleanup_requests_before_delete(self, delete_resources=("pods",), **extra_env):
         self.fake("kubectl")
         self.fake("timeout")
         calls_file = self.root / "calls.jsonl"
@@ -1137,15 +1171,55 @@ class StagingTests(unittest.TestCase):
         operations = [args[:2] for args in kubectl]
         self.assertIn(["delete", "pods"], operations)
         delete = operations.index(["delete", "pods"])
-        self.assertEqual(operations[delete + 1:], [["get", "pods"]])
+        self.assertEqual(operations[delete:], [["delete", resource] for resource in delete_resources]
+                         + [["get", "pods"]])
         self.assertIn("--no-headers", kubectl[-1])
         for args in kubectl[:delete]:
-            deadlines = [call["args"][:2] for call in calls if call["tool"] == "timeout"
-                         and call["args"][2:] == ["kubectl", *args]]
-            self.assertEqual(len(deadlines), 1, args)
-            self.assertEqual(deadlines[0][0], "--signal=KILL")
-            self.assertRegex(deadlines[0][1], r"^[1-5]s$")
+            timeouts = [call["args"][:3] for call in calls if call["tool"] == "timeout"
+                        and call["args"][3:] == ["kubectl", *args]]
+            self.assertEqual(len(timeouts), 1, args)
+            self.assertEqual(timeouts[0][:2], ["--signal=KILL", "--foreground"])
+            self.assertTrue(timeouts[0][2].endswith("s"))
+            seconds = float(timeouts[0][2][:-1])
+            self.assertGreater(seconds, 0)
+            self.assertLessEqual(seconds, min(5, float(extra_env.get("SNAPSHOT_TIMEOUT", 12))))
         return kubectl[:delete]
+
+    def test_cleanup_snapshot_timeout_preserves_deletion_budget(self):
+        # Advance the cleanup clock by more than its deletion budget when the
+        # snapshot starts; it must start timing deletion after capture returns.
+        date = self.bin / "date"
+        date.write_text('#!/bin/sh\n'
+                        'if [ "$1" = +%s ]; then\n'
+                        '  if [ -f "$STAGING_FIXTURE/snapshot-started" ]; then echo 1090; else echo 1000; fi\n'
+                        'else exec /bin/date "$@"; fi\n')
+        date.chmod(0o755)
+        worker = {"metadata": {"name": "fixture-job-worker-0"}}
+        resources = ("pods", "svc", "podgroups.scheduling.x-k8s.io")
+        for hang in ("pods", "events", "python3"):
+            with self.subTest(hang=hang):
+                (self.root / "snapshot-started").unlink(missing_ok=True)
+                self.fixture(pods_json=[worker], events=[], hang_snapshot=hang)
+                if hang == "python3":
+                    self.fake("python3")
+                start = time.monotonic()
+                requests = self.cleanup_requests_before_delete(
+                    resources, INPUT_LOG_DIR=str(self.root.resolve() / hang), INPUT_NNODES="2",
+                    SNAPSHOT_TIMEOUT="2")
+                self.assertLess(time.monotonic() - start, 7)
+                self.assertTrue((self.root / "snapshot-started").exists())
+                self.assertFalse((self.root / "snapshot-finished").exists())
+                self.assertEqual([args[1] for args in requests],
+                                 {"pods": ["pods"], "events": ["pods", "events"], "python3": []}[hang])
+                timeouts = [call["args"] for line in (self.root / "calls.jsonl").read_text().splitlines()
+                            if (call := json.loads(line))["tool"] == "timeout"]
+                publisher, = [args for args in timeouts if args[2] == "python3"]
+                self.assertEqual(publisher[:5], ["--signal=KILL", "2s", "python3", "-I", "-B"])
+                self.assertEqual([(args[1], args[4]) for args in timeouts if args[2:4] == ["kubectl", "delete"]],
+                                 [("10s", resource) for resource in resources])
+                if hang == "events":
+                    snapshot = self.root.resolve() / "events" / "fixture-job" / "pod-status.json"
+                    self.assertEqual(json.loads(snapshot.read_text()), worker)
 
     def test_cleanup_pre_delete_snapshot_writes_when_missing(self):
         log_dir = self.root.resolve() / "logs"
@@ -1163,12 +1237,13 @@ class StagingTests(unittest.TestCase):
                       {"env": [{"name": "TOKEN", "value": "private-fixture-value"}]}]},
                   "status": {"phase": "Failed", "containerStatuses": [
                       {"name": "worker", "state": {"terminated": {"reason": "OOMKilled", "exitCode": 137}}}]}}
-        non_worker = {"metadata": {"name": "fixture-job-helper"}}
+        non_worker = {"metadata": {"name": "observed-helper"}}
         events = [{"involvedObject": {"name": "fixture-job-worker-0"}, "reason": "Failed",
                    "lastTimestamp": f"2026-12-11T00:00:{i:02d}Z"} for i in range(21)]
         unrelated_event = {"involvedObject": {"name": "other-job-worker-0"},
                            "lastTimestamp": "2026-12-11T00:00:59Z"}
-        self.fixture(pods_json=[worker, non_worker], events=[unrelated_event, *reversed(events)])
+        observed_event = {"involvedObject": {"name": "observed-helper"}, "lastTimestamp": "2026-12-11T00:00:21Z"}
+        self.fixture(pods_json=[worker, non_worker], events=[observed_event, unrelated_event, *reversed(events)])
 
         requests = self.cleanup_requests_before_delete(INPUT_LOG_DIR=str(log_dir) + "///")
         self.assertEqual(requests, [
@@ -1176,7 +1251,7 @@ class StagingTests(unittest.TestCase):
             ["get", "events", "-n", "fixture", "-o", "json"],
         ])
         for name, expected in (("pod-status-worker-0.json", worker), ("pod-status.json", worker),
-                               ("pod-events.json", events[1:])):
+                               ("pod-events.json", [*events[2:], observed_event])):
             path = snap_dir / name
             self.assertFalse(path.is_symlink(), name)
             self.assertEqual(path.stat().st_mode & 0o777, 0o600, name)
@@ -1187,10 +1262,32 @@ class StagingTests(unittest.TestCase):
         marker = "Pre-deletion pod snapshot (report-job snapshot missing): "
         summaries = [json.loads(line.split(marker, 1)[1]) for line in log.splitlines() if marker in line]
         self.assertEqual([summary["pod"] for summary in summaries],
-                         ["fixture-job-worker-0", "fixture-job-helper"])
+                         ["fixture-job-worker-0", "observed-helper"])
         self.assertEqual(summaries[0]["containers"][0]["termination"],
                          {"reason": "OOMKilled", "exit_code": 137, "signal": None})
         self.assertNotIn("private-fixture-value", log)
+
+    def test_cleanup_empty_pod_list_still_captures_exact_job_events(self):
+        log_dir = self.root.resolve() / "logs"
+        snap_dir = log_dir / "fixture-job"
+        # Exercise the Darwin system alias without accepting arbitrary links.
+        log_path = log_dir
+        if sys.platform == "darwin" and log_dir.parts[:3] in (("/", "private", "tmp"), ("/", "private", "var")):
+            log_path = Path("/", *log_dir.parts[2:])
+        relevant = [{"involvedObject": {"name": name}}
+                    for name in ("fixture-job", "fixture-job-ssh", "fixture-job-worker-0")]
+        unrelated = [{"involvedObject": {"name": name}}
+                     for name in ("fixture-job-canary-709a5b-worker-0", "fixture-job-ssh-copy",
+                                  "fixture-job-worker-0-bak", "fixture-job-worker-x")]
+        for matches in (relevant, []):
+            with self.subTest(matches=bool(matches)):
+                self.fixture(pods_json=[], events=[*matches, *unrelated])
+                requests = self.cleanup_requests_before_delete(INPUT_LOG_DIR=str(log_path))
+                self.assertEqual([args[:2] for args in requests], [["get", "pods"], ["get", "events"]])
+                events = snap_dir / "pod-events.json"
+                self.assertEqual(json.loads(events.read_text()), matches)
+                self.assertEqual(events.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(list(snap_dir.glob("pod-status*.json")), [])
 
     def test_cleanup_pre_delete_snapshot_skips_when_report_snapshot_exists(self):
         log_dir = self.root.resolve() / "logs"
@@ -1198,12 +1295,71 @@ class StagingTests(unittest.TestCase):
         snap_dir.mkdir(parents=True)
         snapshot = snap_dir / "pod-status.json"
         snapshot.write_text('{"report-job":true}\n')
+        (snap_dir / ".pod-snapshot-stamp").write_text("1234:1")
         before = snapshot.stat()
 
         self.assertEqual(self.cleanup_requests_before_delete(INPUT_LOG_DIR=str(log_dir)), [])
         self.assertEqual(snapshot.read_text(), '{"report-job":true}\n')
         self.assertEqual(snapshot.stat().st_ino, before.st_ino)
         self.assertEqual(snapshot.stat().st_mtime_ns, before.st_mtime_ns)
+
+    def test_cleanup_snapshot_stamp_scopes_report_to_one_run_attempt(self):
+        log_dir = self.root.resolve() / "logs"
+        snapshot = log_dir / "fixture-job" / "pod-status.json"
+        stamp = snapshot.parent / ".pod-snapshot-stamp"
+        self.fake("kubectl")
+        self.fake("timeout")
+        old = {"metadata": {"name": "fixture-job-worker-0", "uid": "old"}}
+        fresh = {"metadata": {"name": "fixture-job-worker-0", "uid": "fresh"}}
+        env = dict(self.env, INPUT_LOG_DIR=str(log_dir), JOB_START_TIME="1764460800", JOB_STATUS="failed")
+        for run_id, attempt, remove_stamp in (("1235", "1", False), ("1234", "2", False), ("1234", "1", True)):
+            with self.subTest(run_id=run_id, attempt=attempt, missing_stamp=remove_stamp):
+                self.fixture(pods_json=[old], events=[])
+                result = subprocess.run([self.bash, str(ACTION / "scripts" / "report-job.sh")],
+                                        env=env, text=True, capture_output=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(stamp.read_text(), "1234:1")
+                self.fixture(pods_json=[fresh], events=[])
+                self.assertEqual(self.cleanup_requests_before_delete(INPUT_LOG_DIR=str(log_dir)), [])
+                self.assertEqual(json.loads(snapshot.read_text()), old)
+                if remove_stamp:
+                    stamp.unlink()
+                requests = self.cleanup_requests_before_delete(INPUT_LOG_DIR=str(log_dir),
+                                                               GITHUB_RUN_ID=run_id, GITHUB_RUN_ATTEMPT=attempt)
+                self.assertEqual([args[:2] for args in requests], [["get", "pods"], ["get", "events"]])
+                self.assertEqual(json.loads(snapshot.read_text()), fresh)
+                self.assertEqual(stamp.read_text(), f"{run_id}:{attempt}")
+
+    def test_submit_clears_old_snapshots_before_first_worker_create(self):
+        # Relocate the manifest directory so the fixture never uses the runner's.
+        action = self.root.resolve() / "action"
+        scripts = action / "scripts"
+        scripts.mkdir(parents=True)
+        (action / "action.yml").touch()
+        submit = (ACTION / "scripts" / "submit.sh").read_text()
+        (scripts / "submit.sh").write_text(submit.replace("/tmp/training-manifests", str(self.root / "manifests")))
+        shutil.copyfile(ACTION / "scripts" / "report-job.sh", scripts / "report-job.sh")
+        log_dir = self.root.resolve() / "logs"
+        snap_dir = log_dir / "fixture-job"
+        snap_dir.mkdir(parents=True)
+        outside = self.root / "outside.json"
+        outside.write_text("outside")
+        (snap_dir / "pod-status.json").symlink_to(outside)
+        (snap_dir / "pod-status-worker-5.json").write_text("old worker")
+        (snap_dir / "pod-events.json").write_text("old events")
+        (snap_dir / ".pod-snapshot-stamp").write_text("1234:1")
+        (snap_dir / "submit.log").touch()
+        self.fake("kubectl")
+        self.fake("timeout")
+        self.fixture(inspect_submit=True, pods_json=[])
+        env = dict(self.env, GITHUB_ACTION_PATH=str(action.resolve()), GITHUB_REPOSITORY="fixture/repo",
+                   GITHUB_JOB_NAME="submit", GITHUB_RUN_ID="1235", INPUT_LOG_DIR=str(log_dir),
+                   INPUT_IMAGE="fixture:latest", INPUT_COMMAND="true", INPUT_NNODES="0")
+        result = subprocess.run([self.bash, str(scripts / "submit.sh")], env=env, text=True,
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 23, result.stdout + result.stderr)
+        self.assertEqual(json.loads((self.root / "snapshots-at-create.json").read_text()), ["submit.log"])
+        self.assertEqual(outside.read_text(), "outside")
 
     def test_cleanup_pre_delete_snapshot_rejects_symlinks(self):
         root = self.root.resolve()
@@ -1239,6 +1395,21 @@ class StagingTests(unittest.TestCase):
             self.assertFalse(snapshot.is_symlink())
             self.assertEqual(json.loads(snapshot.read_text()), worker)
             self.assertEqual(outside.read_text(), '{"untouched":true}')
+
+    def test_cleanup_snapshot_keeps_directory_pinned_during_api_request(self):
+        root = self.root.resolve()
+        log_dir = root / "logs"
+        outside = root / "outside"
+        outside.mkdir()
+        status = outside / "pod-status.json"
+        status.write_text("outside")
+        worker = {"metadata": {"name": "fixture-job-worker-0"}}
+        self.fixture(pods_json=[worker], events=[], swap_snapshot_dir=True)
+        requests = self.cleanup_requests_before_delete(INPUT_LOG_DIR=str(log_dir))
+        self.assertEqual([args[:2] for args in requests], [["get", "pods"], ["get", "events"]])
+        self.assertEqual(list(outside.iterdir()), [status])
+        self.assertEqual(status.read_text(), "outside")
+        self.assertEqual(json.loads((root / "pinned-log-dir" / "pod-status.json").read_text()), worker)
 
     def test_cleanup_pre_delete_snapshot_failure_does_not_block_delete(self):
         self.fixture(pods_json=[{"metadata": {"name": "fixture-job-worker-0"}}], pods_json_status=37)
