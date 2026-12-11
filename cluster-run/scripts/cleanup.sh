@@ -108,7 +108,9 @@ kube_request() {
 # The runner's exec stream can drop before report-job.sh publishes its snapshots.
 capture_pre_cleanup_pod_snapshot() {
   [ -n "${INPUT_LOG_DIR:-}" ] || return 0
-  if [ "${CLUSTER_RUN_SUBMIT_OUTCOME:-}" = "skipped" ] || [ "${CLUSTER_RUN_WORKERS_SUBMITTED:-}" = "false" ]; then
+  if [ "${CLUSTER_RUN_SUBMIT_OUTCOME:-}" = "skipped" ] \
+    || [ "${CLUSTER_RUN_WORKERS_SUBMITTED:-}" = "false" ] \
+    || { [ -n "${CLUSTER_RUN_SUBMIT_OUTCOME:-}" ] && [ "${CLUSTER_RUN_WORKERS_SUBMITTED:-}" != "true" ]; }; then
     bash "$_guard_script_dir/report-job.sh" --snapshot-clear 2>/dev/null || true
     return 0
   fi

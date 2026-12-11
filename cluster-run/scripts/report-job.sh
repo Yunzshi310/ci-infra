@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Best effort on runners without Python. Pin the checked directory as cwd;
-# never reopen the absolute log path after a kubectl request.
+# Best-effort fallback on runners without Python. Pins the checked job directory as
+# cwd and uses an exclusive 0700 mktemp -d staging subdir under umask 077, but
+# unlike the Python dir_fd implementation does not claim kernel directory-fd binding
+# against concurrent directory entry replacement inside a shared writable directory.
 pod_snapshot_jq() {
   local mode=$1 budget=$2 namespace=$3 stamp=$4 invocation_id=${5:-}
   local dir=${INPUT_LOG_DIR:-} job=${JOB_NAME:-} workspace part path=""

@@ -997,7 +997,7 @@ WORKERS_SUBMITTED=true
 set_output "workers_submitted" "true"
 POD_ANNOTATIONS_YAML=""
 if [ -n "${CLUSTER_RUN_INVOCATION_ID:-}" ]; then
-  POD_ANNOTATIONS_YAML="  annotations:"$'\n'"    cluster-run.t-head.cn/invocation-id: \"${CLUSTER_RUN_INVOCATION_ID}\""
+  POD_ANNOTATIONS_YAML=$'\n'"  annotations:"$'\n'"    cluster-run.t-head.cn/invocation-id: \"${CLUSTER_RUN_INVOCATION_ID}\""
 fi
 for i in $(seq 0 $(( NNODES - 1 ))); do
   if [ "$MASTER_MULTI" = true ]; then
@@ -1018,7 +1018,7 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: ${JOB_NAME}-worker-${i}
-  namespace: ${NAMESPACE}${POD_ANNOTATIONS_YAML:+$'\n'"$POD_ANNOTATIONS_YAML"}
+  namespace: ${NAMESPACE}${POD_ANNOTATIONS_YAML}
   labels:
 ${POD_LABELS}
     worker-index: "${i}"

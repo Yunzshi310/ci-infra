@@ -1543,6 +1543,55 @@ class StagingTests(unittest.TestCase):
         self.assertIn('set_output "workers_submitted" "true"', submit_text)
         self.assertIn('cluster-run.t-head.cn/invocation-id', submit_text)
 
+    def test_submit_pod_manifest_valid_yaml_on_bash32_and_cleanup_clears_when_workers_submitted_empty(self):
+        # 1. Verify non-empty CLUSTER_RUN_INVOCATION_ID produces valid YAML without literal $'\n' on Bash 3.2.
+        action = self.root.resolve() / "action-yaml"
+        scripts = action / "scripts"
+        manifests = self.root.resolve() / "manifests-yaml"
+        scripts.mkdir(parents=True)
+        (action / "action.yml").touch()
+        submit_src = (ACTION / "scripts" / "submit.sh").read_text()
+        (scripts / "submit.sh").write_text(submit_src.replace("/tmp/training-manifests", str(manifests)))
+        shutil.copyfile(ACTION / "scripts" / "report-job.sh", scripts / "report-job.sh")
+        log_dir = self.root.resolve() / "yaml-logs"
+        (log_dir / "fixture-job").mkdir(parents=True)
+        self.fake("kubectl")
+        self.fake("timeout")
+        self.fixture(inspect_submit=True, pods_json=[])
+        inv_id = "11111111-2222-3333-4444-555555555555"
+        env = dict(self.env, GITHUB_ACTION_PATH=str(action.resolve()), GITHUB_REPOSITORY="fixture/repo",
+                   GITHUB_JOB_NAME="submit", GITHUB_RUN_ID="1235", INPUT_LOG_DIR=str(log_dir),
+                   INPUT_NAMESPACE="fixture", INPUT_IMAGE="fixture:latest", INPUT_COMMAND="true",
+                   INPUT_NNODES="0", CLUSTER_RUN_INVOCATION_ID=inv_id)
+        result = subprocess.run([self.bash, str(scripts / "submit.sh")], env=env, text=True,
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 23, result.stdout + result.stderr)
+        manifest = manifests / "pod-worker-0.yaml"
+        manifest_text = manifest.read_text()
+        self.assertNotIn("$'\\n'", manifest_text)
+        self.assertIn(f'cluster-run.t-head.cn/invocation-id: "{inv_id}"', manifest_text)
+        if shutil.which("ruby"):
+            parse = subprocess.run(
+                ["ruby", "-ryaml", "-e", "doc = YAML.safe_load(File.read(ARGV[0])); raise unless doc.dig('metadata', 'namespace') == 'fixture' && doc.dig('metadata', 'annotations', 'cluster-run.t-head.cn/invocation-id') == ARGV[1]",
+                 str(manifest), inv_id],
+                text=True, capture_output=True, timeout=10,
+            )
+            self.assertEqual(parse.returncode, 0, parse.stdout + parse.stderr)
+
+        # 2. Empty CLUSTER_RUN_WORKERS_SUBMITTED with failed submit outcome clears stale snapshots and issues 0 queries.
+        snap_dir = self.root.resolve() / "empty-submit-out" / "fixture-job"
+        snap_dir.mkdir(parents=True)
+        (snap_dir / "pod-status.json").write_text('{"old":true}')
+        (snap_dir / ".pod-snapshot-stamp").write_text("1234:1:prev")
+        self.fixture(pods_json=[{"metadata": {"name": "fixture-job-worker-0", "uid": "old-0"}}], events=[])
+        requests = self.cleanup_requests_before_delete(
+            INPUT_LOG_DIR=str(snap_dir.parent), CLUSTER_RUN_INVOCATION_ID="cur-inv",
+            CLUSTER_RUN_SUBMIT_OUTCOME="failure", CLUSTER_RUN_WORKERS_SUBMITTED="",
+        )
+        self.assertEqual(requests, [])
+        self.assertFalse((snap_dir / "pod-status.json").exists())
+        self.assertFalse((snap_dir / ".pod-snapshot-stamp").exists())
+
     def test_snapshot_clear_without_python3_or_jq_does_not_follow_symlinks(self):
         self.fake("timeout")
         path = self.snapshot_path_without_python3(with_jq=False)
