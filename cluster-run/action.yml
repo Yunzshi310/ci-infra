@@ -246,9 +246,13 @@ runs:
         INPUT_JOB_SUFFIX: ${{ inputs.job_suffix }}
         MATRIX_JSON: ${{ toJSON(matrix) }}
         PPU_RUNNER_NAME: ${{ runner.name }}
+        INPUT_LOG_DIR: ${{ inputs.log_dir }}
       run: |
         _job_name="$(bash "$GITHUB_ACTION_PATH/scripts/job-name.sh")"
+        [ -z "${INPUT_LOG_DIR:-}" ] || JOB_NAME="${_job_name}" bash "$GITHUB_ACTION_PATH/scripts/report-job.sh" --snapshot-clear 2>/dev/null || true
+        _invocation_id="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || printf '%s-%s-%s' "$(date +%s)" "$$" "${RANDOM:-0}")"
         echo "job_name=${_job_name}" >> "$GITHUB_OUTPUT"
+        echo "invocation_id=${_invocation_id}" >> "$GITHUB_OUTPUT"
         echo "Job name: ${_job_name}"
 
     - name: Stage source to NAS
@@ -290,6 +294,7 @@ runs:
         GITHUB_WORKFLOW_NAME: ${{ github.workflow }}
         MATRIX_JSON: ${{ toJSON(matrix) }}
         JOB_NAME: ${{ steps.naming.outputs.job_name }}
+        CLUSTER_RUN_INVOCATION_ID: ${{ steps.naming.outputs.invocation_id }}
         INPUT_DMESG_POLICY: ${{ inputs.dmesg_policy }}
         INPUT_LOG_DIR: ${{ inputs.log_dir }}
         USER_ENV_JSON: ${{ toJSON(env) }}
@@ -301,6 +306,7 @@ runs:
       shell: bash
       env:
         JOB_NAME: ${{ steps.naming.outputs.job_name }}
+        CLUSTER_RUN_INVOCATION_ID: ${{ steps.naming.outputs.invocation_id }}
         JOB_START_TIME: ${{ steps.submit.outputs.start_time }}
         JOB_DEADLINE: ${{ steps.submit.outputs.deadline }}
         JOB_POD_DEADLINE: ${{ steps.submit.outputs.pod_deadline }}
@@ -318,6 +324,7 @@ runs:
       shell: bash
       env:
         JOB_NAME: ${{ steps.naming.outputs.job_name }}
+        CLUSTER_RUN_INVOCATION_ID: ${{ steps.naming.outputs.invocation_id }}
         INPUT_NAMESPACE: ${{ inputs.namespace }}
         INPUT_NNODES: ${{ inputs.nnodes }}
         INPUT_CLEANUP_POLICY: ${{ inputs.cleanup_policy }}

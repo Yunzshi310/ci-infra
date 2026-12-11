@@ -1,10 +1,157 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Best effort on runners without Python. Pin the checked directory as cwd;
+# never reopen the absolute log path after a kubectl request.
+pod_snapshot_jq() {
+  local mode=$1 budget=$2 namespace=$3 stamp=$4
+  local dir=${INPUT_LOG_DIR:-} job=${JOB_NAME:-} workspace part path=""
+  local status_file=pod-status.json events_file=pod-events.json stamp_file=.pod-snapshot-stamp
+  local pods events workers index pod worker_zero="" deadline
+  local LC_ALL=C CDPATH=""
+  local -a parts=()
+
+  snapshot_clear() {
+    local file
+    for file in "$stamp_file" "$events_file" "$status_file" pod-status-worker-*.json; do
+      if [ -L "$file" ] || [ -f "$file" ]; then
+        rm -f -- "$file" || return 1
+      fi
+    done
+  }
+
+  snapshot_current() {
+    local actual=""
+    [ ! -L "$status_file" ] && [ -f "$status_file" ] || return 1
+    [ -n "$stamp" ] || return 0
+    [ ! -L "$stamp_file" ] && [ -f "$stamp_file" ] || return 1
+    # Read to EOF without dropping trailing newlines or accepting NUL bytes.
+    if IFS= read -r -d '' actual < "$stamp_file"; then
+      return 1
+    fi
+    [ "$actual" = "$stamp" ]
+  }
+
+  snapshot_write() {
+    local file=$1 data=$2 tmp
+    local -a move=(-f)
+    case "$OSTYPE" in linux*) move+=(-T) ;; darwin*) move+=(-h) ;; esac
+    tmp=$(mktemp .pod-snapshot-XXXXXXXX) || return 1
+    if chmod 0600 "$tmp" && printf '%s' "$data" > "$tmp" &&
+       [ ! -L "$file" ] && [ ! -d "$file" ] && mv "${move[@]}" -- "$tmp" "$file"; then
+      return 0
+    fi
+    rm -f -- "$tmp"
+    return 1
+  }
+
+  snapshot_items() {
+    local resource=$1 seconds
+    shift
+    seconds=$(jq -n --argjson deadline "$deadline" '[($deadline - now), 5] | min | select(. > 0)') || return 1
+    [ -n "$seconds" ] || return 1
+    timeout --signal=KILL --foreground "${seconds}s" \
+      kubectl get "$resource" -n "$namespace" "$@" -o json | jq -ce '.items | arrays'
+  }
+
+  if [ "$mode" != clear ] && ! command -v jq >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ "$mode" = capture ]; then
+    deadline=$(jq -n --arg budget "$budget" 'now + ($budget | tonumber)')
+  fi
+  case "$job" in ''|.|..|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  case "$dir" in /*) ;; *) return 1 ;; esac
+  while [ "$dir" != "${dir%/}" ]; do dir=${dir%/}; done
+  case "$dir/" in /|*//*|*/./*|*/../*|*[[:cntrl:]]*) return 1 ;; esac
+  case "$OSTYPE:$dir" in
+    darwin*:/tmp|darwin*:/tmp/*|darwin*:/var|darwin*:/var/*) dir=/private$dir ;;
+  esac
+  dir=$dir/$job
+  if [ -n "${GITHUB_WORKSPACE:-}" ]; then
+    workspace=$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P) || return 1
+    case "$dir" in "$workspace"|"${workspace%/}"/*) return 1 ;; esac
+  fi
+  umask 077
+  IFS=/ read -ra parts <<< "${dir#/}"
+  cd /
+  for part in "${parts[@]}"; do
+    path=$path/$part
+    [ ! -L "./$part" ] || return 1
+    if [ ! -d "./$part" ]; then
+      [ ! -e "./$part" ] || return 1
+      [ "$mode" != clear ] || return 0
+      mkdir -- "./$part"
+    fi
+    [ ! -L "./$part" ] && cd -P -- "./$part" && [ "$PWD" = "$path" ] || return 1
+  done
+
+  if [ "$mode" = clear ]; then
+    snapshot_clear
+    return
+  elif [ "$mode" = capture ]; then
+    if snapshot_current; then return 0; fi
+    pods=$(snapshot_items pods -l "ppu-job=$job") || return 0
+    if snapshot_current; then return 0; fi
+  else
+    pods=$(jq -ce '.items | arrays')
+  fi
+
+  snapshot_clear
+  if [ "$mode" = capture ]; then
+    jq -r '.[] | "[cleanup] Pre-deletion pod snapshot (report-job snapshot missing): " + ({
+      pod: .metadata.name, node: .spec.nodeName, phase: .status.phase, pod_reason: .status.reason,
+      deleting: (.metadata.deletionTimestamp != null),
+      containers: [ .status.containerStatuses[]? | {
+        name, waiting_reason: .state.waiting.reason,
+        termination: (.state.terminated | if . == null then null else
+          {reason, exit_code: .exitCode, signal} end)
+      } ]
+    } | tojson)' <<< "$pods"
+  fi
+  workers=$(jq -r '.[] | (.metadata.name // "" | capture("-worker-(?<index>[0-9]+)\\z").index) as $index
+    | "\($index)\t\(.)"' <<< "$pods")
+  while IFS=$'\t' read -r index pod; do
+    [ -n "$index" ] || continue
+    snapshot_write "pod-status-worker-$index.json" "$pod"$'\n'
+    if [ "$index" = 0 ]; then worker_zero=$pod; fi
+  done <<< "$workers"
+  if [ -n "$stamp" ] && [ -n "$workers" ]; then snapshot_write "$stamp_file" "$stamp"; fi
+  if [ -n "$worker_zero" ]; then snapshot_write "$status_file" "$worker_zero"$'\n'; fi
+
+  if [ "$mode" = capture ] && events=$(snapshot_items events); then
+    events=$(jq -cs --arg job "$job" '
+      (reduce (.[0][] | select(.metadata.name | type == "string")) as $pod
+        ({}; .[$pod.metadata.name] = ($pod.metadata.uid // ""))) as $uids
+      | ($job + "-worker-") as $prefix
+      | [.[1][] | .involvedObject as $ref | $ref.name as $name
+        | select($name | type == "string")
+        | select($name == $job or $name == ($job + "-ssh") or ($uids | has($name))
+          or ($name | startswith($prefix) and (ltrimstr($prefix) | test("^[0-9]+\\z"))))
+        | ($uids[$name] // "") as $uid
+        | select($uid == "" or ($ref.uid // "") == "" or $ref.uid == $uid)]
+      | sort_by([.lastTimestamp, .eventTime, .metadata.creationTimestamp]
+        | map(select(type == "string" and length > 0)) | first // "") | .[-20:]' <<< "$pods"$'\n'"$events")
+    snapshot_write "$events_file" "$events"$'\n'
+  fi
+}
+
 # Share the snapshot filesystem operations with submit and cleanup. In capture
 # mode the outer timeout bounds even directory traversal, parsing and writes.
 pod_snapshot() {
   local mode=$1 budget=$2 namespace=${3:-}
+  local run_id=${GITHUB_RUN_ID:-} attempt=${GITHUB_RUN_ATTEMPT:-} invocation_id=${CLUSTER_RUN_INVOCATION_ID:-}
+  local stamp=""
+  if [ -n "$invocation_id" ]; then
+    stamp="$run_id:$attempt:$invocation_id"
+  elif [ -n "$run_id" ]; then
+    stamp="$run_id:$attempt"
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    timeout --signal=KILL "${budget}s" bash -euo pipefail -c \
+      "$(declare -f pod_snapshot_jq)"$'\npod_snapshot_jq "$@"' report-job.sh "$mode" "$budget" "$namespace" "$stamp"
+    return
+  fi
   timeout --signal=KILL "${budget}s" python3 -I -B -c '
 import json
 import os
@@ -15,9 +162,9 @@ import subprocess
 import sys
 import time
 
-mode, budget, log_dir, job, run_id, attempt, namespace = sys.argv[1:]
+mode, budget, log_dir, job, stamp, namespace = sys.argv[1:]
 deadline = time.monotonic() + float(budget)
-stamp = f"{run_id}:{attempt}".encode() if run_id else None
+stamp = stamp.encode() if stamp else None
 status_file = "pod-status.json"
 events_file = "pod-events.json"
 stamp_file = ".pod-snapshot-stamp"
@@ -171,14 +318,20 @@ def kube_items(resource, *options):
 
 
 def publish_events(dfd, events, pods):
-    names = {(pod.get("metadata") or {}).get("name") for pod in pods}
-    names.update((job, f"{job}-ssh"))
+    metadata = (pod.get("metadata") or {} for pod in pods)
+    pod_uids = {meta.get("name"): meta.get("uid") for meta in metadata}
+    names = set(pod_uids) | {job, f"{job}-ssh"}
     worker_name = re.compile(rf"{re.escape(job)}-worker-\d+")
     matched = []
     for event in events:
-        name = (event.get("involvedObject") or {}).get("name")
-        if isinstance(name, str) and (name in names or worker_name.fullmatch(name)):
-            matched.append(event)
+        ref = event.get("involvedObject") or {}
+        name = ref.get("name")
+        if not isinstance(name, str) or not (name in names or worker_name.fullmatch(name)):
+            continue
+        expected_uid = pod_uids.get(name)
+        if expected_uid and ref.get("uid") and ref["uid"] != expected_uid:
+            continue
+        matched.append(event)
     matched.sort(key=lambda e: e.get("lastTimestamp") or e.get("eventTime")
                  or (e.get("metadata") or {}).get("creationTimestamp") or "")
     write_json(dfd, events_file, matched[-20:])
@@ -211,7 +364,7 @@ def snapshot():
 
 
 snapshot()
-' "$mode" "$budget" "$INPUT_LOG_DIR" "$JOB_NAME" "${GITHUB_RUN_ID:-}" "${GITHUB_RUN_ATTEMPT:-}" "$namespace"
+' "$mode" "$budget" "$INPUT_LOG_DIR" "$JOB_NAME" "$stamp" "$namespace"
 }
 
 case "${1:-}" in
