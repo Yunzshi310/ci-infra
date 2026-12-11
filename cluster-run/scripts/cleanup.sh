@@ -108,6 +108,10 @@ kube_request() {
 # The runner's exec stream can drop before report-job.sh publishes its snapshots.
 capture_pre_cleanup_pod_snapshot() {
   [ -n "${INPUT_LOG_DIR:-}" ] || return 0
+  if [ "${CLUSTER_RUN_SUBMIT_OUTCOME:-}" = "skipped" ]; then
+    bash "$_guard_script_dir/report-job.sh" --snapshot-clear 2>/dev/null || true
+    return 0
+  fi
   # A zero duration would disable timeout entirely.
   if ! [[ "$SNAPSHOT_TIMEOUT" =~ ^[0-9]+([.][0-9]+)?$ && "$SNAPSHOT_TIMEOUT" =~ [1-9] ]]; then
     SNAPSHOT_TIMEOUT=12

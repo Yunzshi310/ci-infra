@@ -1425,6 +1425,55 @@ class StagingTests(unittest.TestCase):
                 self.assertEqual(stamp.read_text(), "1234:1:second")
                 self.assertEqual(self.cleanup_requests_before_delete(**cleanup_env), [])
 
+    def test_cleanup_excludes_stale_uid_worker_events_when_pods_empty_or_partial_and_skips_when_submit_skipped(self):
+        self.fake("kubectl")
+        self.fake("timeout")
+        w0 = {"metadata": {"name": "fixture-job-worker-0", "uid": "new-0"}}
+        stale_w0 = {"involvedObject": {"kind": "Pod", "name": "fixture-job-worker-0", "uid": "old-0"}}
+        stale_w1 = {"involvedObject": {"kind": "Pod", "name": "fixture-job-worker-1", "uid": "old-1"}}
+        fresh_w0 = {"involvedObject": {"kind": "Pod", "name": "fixture-job-worker-0", "uid": "new-0"}}
+        group_ev = {"involvedObject": {"kind": "PodGroup", "name": "fixture-job", "uid": "pg-uid"}}
+        paths = {"python": self.env["PATH"], "jq": self.snapshot_path_without_python3()}
+        for backend, path in paths.items():
+            # 1. Empty pods=[] rejects stale-UID worker event while preserving job-level PodGroup event.
+            with self.subTest(backend=backend, scenario="empty_pods"):
+                log_dir = self.root.resolve() / f"{backend}-empty"
+                self.fixture(pods_json=[], events=[stale_w0, group_ev])
+                requests = self.cleanup_requests_before_delete(
+                    PATH=path, INPUT_LOG_DIR=str(log_dir), CLUSTER_RUN_INVOCATION_ID="empty-case"
+                )
+                self.assertEqual([args[:2] for args in requests], [["get", "pods"], ["get", "events"]])
+                self.assertEqual(json.loads((log_dir / "fixture-job" / "pod-events.json").read_text()), [group_ev])
+
+            # 2. Partial workers=[w0] rejects unobserved stale_w1(old-1) and keeps fresh_w0(new-0).
+            with self.subTest(backend=backend, scenario="partial_workers"):
+                log_dir = self.root.resolve() / f"{backend}-partial"
+                self.fixture(pods_json=[w0], events=[stale_w1, fresh_w0])
+                requests = self.cleanup_requests_before_delete(
+                    PATH=path, INPUT_LOG_DIR=str(log_dir), CLUSTER_RUN_INVOCATION_ID="partial-case"
+                )
+                self.assertEqual([args[:2] for args in requests], [["get", "pods"], ["get", "events"]])
+                self.assertEqual(json.loads((log_dir / "fixture-job" / "pod-events.json").read_text()), [fresh_w0])
+
+            # 3. CLUSTER_RUN_SUBMIT_OUTCOME=skipped clears stale snapshots and issues zero snapshot kubectl queries.
+            with self.subTest(backend=backend, scenario="submit_skipped"):
+                log_dir = self.root.resolve() / f"{backend}-skipped"
+                snap_dir = log_dir / "fixture-job"
+                snap_dir.mkdir(parents=True)
+                (snap_dir / "pod-status.json").write_text('{"old":true}')
+                (snap_dir / ".pod-snapshot-stamp").write_text("1234:1:old")
+                self.fixture(pods_json=[w0], events=[fresh_w0])
+                requests = self.cleanup_requests_before_delete(
+                    PATH=path, INPUT_LOG_DIR=str(log_dir),
+                    CLUSTER_RUN_INVOCATION_ID="skipped-case", CLUSTER_RUN_SUBMIT_OUTCOME="skipped",
+                )
+                self.assertEqual(requests, [])
+                self.assertFalse((snap_dir / "pod-status.json").exists())
+                self.assertFalse((snap_dir / ".pod-snapshot-stamp").exists())
+
+        action_text = (ACTION / "action.yml").read_text()
+        self.assertIn("CLUSTER_RUN_SUBMIT_OUTCOME: ${{ steps.submit.outcome }}", action_text)
+
     def test_snapshot_clear_without_python3_or_jq_does_not_follow_symlinks(self):
         self.fake("timeout")
         path = self.snapshot_path_without_python3(with_jq=False)

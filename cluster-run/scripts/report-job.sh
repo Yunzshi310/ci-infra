@@ -126,10 +126,19 @@ pod_snapshot_jq() {
       | ($job + "-worker-") as $prefix
       | [.[1][] | .involvedObject as $ref | $ref.name as $name
         | select($name | type == "string")
-        | select($name == $job or $name == ($job + "-ssh") or ($uids | has($name))
-          or ($name | startswith($prefix) and (ltrimstr($prefix) | test("^[0-9]+\\z"))))
+        | ($name | startswith($prefix) and (ltrimstr($prefix) | test("^[0-9]+\\z"))) as $is_worker
+        | select($name == $job or $name == ($job + "-ssh") or ($uids | has($name)) or $is_worker)
         | ($uids[$name] // "") as $uid
-        | select($uid == "" or ($ref.uid // "") == "" or $ref.uid == $uid)]
+        | ($ref.uid // "") as $ev_uid
+        | select(
+            $ev_uid == ""
+            or (
+              if ($is_worker or ($ref.kind == "Pod") or ($uids | has($name)))
+              then ($uid != "" and $ev_uid == $uid)
+              else true
+              end
+            )
+          )]
       | sort_by([.lastTimestamp, .eventTime, .metadata.creationTimestamp]
         | map(select(type == "string" and length > 0)) | first // "") | .[-20:]' <<< "$pods"$'\n'"$events")
     snapshot_write "$events_file" "$events"$'\n'
@@ -319,18 +328,23 @@ def kube_items(resource, *options):
 
 def publish_events(dfd, events, pods):
     metadata = (pod.get("metadata") or {} for pod in pods)
-    pod_uids = {meta.get("name"): meta.get("uid") for meta in metadata}
+    pod_uids = {meta.get("name"): meta.get("uid") for meta in metadata if isinstance(meta.get("name"), str)}
     names = set(pod_uids) | {job, f"{job}-ssh"}
     worker_name = re.compile(rf"{re.escape(job)}-worker-\d+")
     matched = []
     for event in events:
         ref = event.get("involvedObject") or {}
         name = ref.get("name")
-        if not isinstance(name, str) or not (name in names or worker_name.fullmatch(name)):
+        if not isinstance(name, str):
             continue
-        expected_uid = pod_uids.get(name)
-        if expected_uid and ref.get("uid") and ref["uid"] != expected_uid:
+        is_worker = bool(worker_name.fullmatch(name))
+        if not (name in names or is_worker):
             continue
+        ev_uid = ref.get("uid")
+        if ev_uid and (is_worker or ref.get("kind") == "Pod" or name in pod_uids):
+            expected_uid = pod_uids.get(name)
+            if not expected_uid or ev_uid != expected_uid:
+                continue
         matched.append(event)
     matched.sort(key=lambda e: e.get("lastTimestamp") or e.get("eventTime")
                  or (e.get("metadata") or {}).get("creationTimestamp") or "")

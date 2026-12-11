@@ -325,6 +325,7 @@ runs:
       env:
         JOB_NAME: ${{ steps.naming.outputs.job_name }}
         CLUSTER_RUN_INVOCATION_ID: ${{ steps.naming.outputs.invocation_id }}
+        CLUSTER_RUN_SUBMIT_OUTCOME: ${{ steps.submit.outcome }}
         INPUT_NAMESPACE: ${{ inputs.namespace }}
         INPUT_NNODES: ${{ inputs.nnodes }}
         INPUT_CLEANUP_POLICY: ${{ inputs.cleanup_policy }}
