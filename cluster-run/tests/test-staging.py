@@ -422,7 +422,12 @@ class StagingTests(unittest.TestCase):
                 if "OUTCOME" in key:
                     env[key] = "failure" if '[ "$ALLOCATION_OUTCOME" = failure ]' in script else "success"
                 elif key == "ALLOCATION_STATUS":
-                    env[key] = "timeout" if '[ "$ALLOCATION_STATUS" = timeout ]' in script else "succeeded"
+                    if '[ "$ALLOCATION_STATUS" = timeout ]' in script:
+                        env[key] = "timeout"
+                    elif '[ "$ALLOCATION_STATUS" = failed ]' in script:
+                        env[key] = "failed"
+                    else:
+                        env[key] = "succeeded"
                 elif key == "ALLOCATION_PODS":
                     env[key] = ""
                 else:
@@ -456,7 +461,7 @@ class StagingTests(unittest.TestCase):
                     "execution_timeout_minutes",
                     "host_volumes", "extra_env", "master_port", "cleanup_policy", "source_dir",
                     "node_selector", "container_options", "artifact_paths", "job_suffix", "dmesg_policy",
-                    "rack_policy", "rack_count", "log_dir"}
+                    "rack_policy", "rack_count", "segment_policy", "log_dir"}
         self.assertEqual(set(self.action["inputs"]) - existing, {"launch_mode", "setup_command", "ssh_port"})
         for key, default in (("launch_mode", "each-node"), ("setup_command", ""), ("ssh_port", "2222"),
                              ("execution_timeout_minutes", "")):
@@ -483,6 +488,14 @@ class StagingTests(unittest.TestCase):
         self.assertIs(self.action["inputs"]["rack_count"].get("required", False), False)
         self.assertEqual(steps["submit"]["env"]["INPUT_RACK_COUNT"], "${{ inputs.rack_count }}")
         self.assertEqual(self.action["outputs"]["task_racks"]["value"], "${{ steps.submit.outputs.task_racks }}")
+
+    def test_segment_policy_input_is_optional_and_reaches_submission(self):
+        policy = self.action["inputs"]["segment_policy"]
+        self.assertEqual(policy["default"], "")
+        self.assertIs(policy.get("required", False), False)
+        steps = {step["id"]: step for step in self.action["runs"]["steps"] if "id" in step}
+        self.assertEqual(steps["submit"]["env"]["INPUT_SEGMENT_POLICY"], "${{ inputs.segment_policy }}")
+        self.assertEqual(self.action["outputs"]["task_segments"]["value"], "${{ steps.submit.outputs.task_segments }}")
 
     def test_master_preflight_validates_mode_and_port_without_cluster_side_effects(self):
         self.fake("kubectl")
@@ -697,8 +710,8 @@ class StagingTests(unittest.TestCase):
 
     def test_ci_master_evidence_cleanup_stays_within_its_owned_directory(self):
         step = next(step for step in self.master_job()["steps"] if step["name"] == "Remove master execution evidence")
-        prefix = str(self.root / "master-ci-")
-        script = step["run"].replace("/wl_nas/devops/master-ci-", prefix)
+        prefix = str(self.root / "master-ci-123-1-")
+        script = step["run"].replace("/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/master-ci-", prefix)
         owned = self.root / "master-ci-123-1-ABC123"
         other = self.root / "other-proof"
         for path in (owned, other):
@@ -711,6 +724,12 @@ class StagingTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(owned.exists())
         self.assertTrue(other.exists())
+
+    def test_ci_master_fixture_creates_run_parent_before_mktemp(self):
+        step = next(step for step in self.master_job()["steps"] if step["name"] == "Prepare master execution evidence")
+        run = step["run"]
+        self.assertIn('mkdir -p "/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"', run)
+        self.assertLess(run.index("mkdir -p"), run.index("mktemp -d"))
 
     def test_ci_master_secret_authorization_denial_fails_instead_of_skipping(self):
         self.fake("kubectl")
@@ -1551,7 +1570,10 @@ class StagingTests(unittest.TestCase):
         scripts.mkdir(parents=True)
         (action / "action.yml").touch()
         submit_src = (ACTION / "scripts" / "submit.sh").read_text()
-        (scripts / "submit.sh").write_text(submit_src.replace("/tmp/training-manifests", str(manifests)))
+        submit_reloc = submit_src.replace("/tmp/training-manifests", str(manifests)).replace(
+            'RUN_DIR_HOST="/wl_nas/devops/', f'RUN_DIR_HOST="{self.nas}/'
+        )
+        (scripts / "submit.sh").write_text(submit_reloc)
         shutil.copyfile(ACTION / "scripts" / "report-job.sh", scripts / "report-job.sh")
         log_dir = self.root.resolve() / "yaml-logs"
         (log_dir / "fixture-job").mkdir(parents=True)
@@ -1629,7 +1651,10 @@ class StagingTests(unittest.TestCase):
         scripts.mkdir(parents=True)
         (action / "action.yml").touch()
         submit = (ACTION / "scripts" / "submit.sh").read_text()
-        (scripts / "submit.sh").write_text(submit.replace("/tmp/training-manifests", str(self.root / "manifests")))
+        submit_reloc = submit.replace("/tmp/training-manifests", str(self.root / "manifests")).replace(
+            'RUN_DIR_HOST="/wl_nas/devops/', f'RUN_DIR_HOST="{self.nas}/'
+        )
+        (scripts / "submit.sh").write_text(submit_reloc)
         shutil.copyfile(ACTION / "scripts" / "report-job.sh", scripts / "report-job.sh")
         log_dir = self.root.resolve() / "logs"
         snap_dir = log_dir / "fixture-job"

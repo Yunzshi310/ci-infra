@@ -56,6 +56,13 @@ def rack_node(name, rack):
                                     "allocatable": {"alibabacloud.com/ppu": "8"}}}
 
 
+def segment_node(name, segment):
+    return {"metadata": {"name": name, "labels": {
+                "board-type": "OAM-810E", "segment": segment}},
+            "spec": {}, "status": {"conditions": [{"type": "Ready", "status": "True"}],
+                                    "allocatable": {"alibabacloud.com/ppu": "16"}}}
+
+
 def fake_command(tool, args):
     root = Path(os.environ["LIFECYCLE_FIXTURE"])
     fixture = json.loads((root / "fixture.json").read_text())
@@ -296,6 +303,9 @@ class LifecycleTests(unittest.TestCase):
                 .replace("/wl_nas/devops/runtime/master", str(self.runtime))
                 .replace("/mnt/wl_nas/devops/cache", str(self.root / "cache"))
                 .replace("/wl_nas/devops/cache", str(self.root / "cache"))
+                .replace("/wl_nas/devops/dmesg", str(self.root / "dmesg"))
+                .replace("/mnt/wl_nas/devops/${RUN_ID}-${RUN_ATTEMPT}", str(self.root / "rundir-mnt"))
+                .replace("/wl_nas/devops/${RUN_ID}-${RUN_ATTEMPT}", str(self.root / "rundir"))
                 .replace("/dev/shm", str(self.shm)))
 
     def stop_processes(self):
@@ -1049,6 +1059,124 @@ class LifecycleTests(unittest.TestCase):
                 self.assertIn("timed out", text)
                 self.assertFalse(any(call["args"][0] in ("patch", "replace") for call in self.calls("kubectl")))
 
+    def test_segment_policy_generates_unpinned_job_scoped_constraints(self):
+        for policy in ("", "same"):
+            with self.subTest(policy=policy):
+                nodes = [segment_node(f"node-{i}", segment)
+                         for i, segment in enumerate(("SG-a", "SG-b", "SG-c"))]
+                self.configure([pod(i, scheduled=EPOCH) for i in range(3)], nodes=nodes)
+                rc, outputs, text = self.run_script(
+                    "submit.sh", INPUT_NNODES="3", INPUT_NODE_SELECTOR="board-type=OAM-810E",
+                    INPUT_SEGMENT_POLICY=policy)
+                self.assertEqual(rc, 0, text)
+                self.assertEqual(outputs["job_status"], "scheduled")
+                self.assertEqual(self.manifest("podgroup.yaml")["spec"]["minMember"], 3)
+                if policy:
+                    self.assertEqual(json.loads(outputs["task_segments"]), ["SG-a", "SG-b", "SG-c"])
+                else:
+                    self.assertEqual(outputs["task_segments"], "")
+                self.assertEqual(outputs["task_racks"], "")
+                selector = {"matchLabels": {"ppu-job": self.env["JOB_NAME"]}}
+                for index in range(3):
+                    spec = self.worker_manifest(index)["spec"]
+                    self.assertEqual(spec["nodeSelector"], {"board-type": "OAM-810E"})
+                    affinity = spec["affinity"]
+                    anti = affinity["podAntiAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+                    self.assertEqual(anti, [{"labelSelector": selector, "topologyKey": "kubernetes.io/hostname"}])
+                    if policy:
+                        terms = affinity["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
+                        self.assertEqual(terms, [{"matchExpressions": [{"key": "segment", "operator": "Exists"}]}])
+                        self.assertIn(f"Node: node-{index} (segment=SG-{chr(97 + index)})", text)
+                        self.assertEqual(affinity["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"],
+                                         [{"labelSelector": selector, "topologyKey": "segment"}])
+                    else:
+                        self.assertNotIn("nodeAffinity", affinity)
+                        self.assertNotIn("podAffinity", affinity)
+                        self.assertNotIn("segment=", text)
+                    self.assertNotIn("topologySpreadConstraints", spec)
+
+    def test_same_segment_policy_supports_a_single_worker(self):
+        for count in ("0", "1"):
+            with self.subTest(nnodes=count):
+                self.configure([pod(0, scheduled=EPOCH)], nodes=[segment_node("node-0", "SG-x")])
+                rc, outputs, text = self.run_script(
+                    "submit.sh", INPUT_NNODES=count, INPUT_SEGMENT_POLICY="same",
+                    INPUT_NODE_SELECTOR="board-type=OAM-810E")
+                self.assertEqual(rc, 0, text)
+                self.assertEqual(outputs["job_status"], "scheduled")
+                affinity = self.worker_manifest()["spec"]["affinity"]
+                self.assertEqual(set(affinity), {"nodeAffinity"})
+                self.assertIn("segment=SG-x", text)
+
+    def test_segment_policy_accepts_zw_810e_board_alias(self):
+        self.configure([pod(i, scheduled=EPOCH) for i in range(2)],
+                       nodes=[segment_node(f"node-{i}", "SG-x") for i in range(2)])
+        rc, outputs, text = self.run_script(
+            "submit.sh", INPUT_NNODES="2", INPUT_SEGMENT_POLICY="same",
+            INPUT_NODE_SELECTOR="board-type=ZW-810E")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(self.worker_manifest()["spec"]["nodeSelector"], {"board-type": "OAM-810E"})
+        self.assertEqual(json.loads(outputs["task_segments"]), ["SG-x", "SG-x"])
+
+    def test_segment_policy_constraints_are_preserved_in_master_mode(self):
+        self.configure([pod(i, scheduled=EPOCH) for i in range(2)],
+                       nodes=[segment_node(f"node-{i}", "SG-x") for i in range(2)])
+        rc, outputs, text = self.run_script(
+            "submit.sh", INPUT_NNODES="2", INPUT_SEGMENT_POLICY="same", INPUT_LAUNCH_MODE="master",
+            INPUT_NODE_SELECTOR="board-type=OAM-810E")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(outputs["job_status"], "scheduled")
+        _, secret = self.secret()
+        self.assertEqual(len(json.loads(secret["nodes.json"])), 2)
+        for index in range(2):
+            spec = self.worker_manifest(index)["spec"]
+            self.assertIn("nodeAffinity", spec["affinity"])
+            self.assertIn("podAntiAffinity", spec["affinity"])
+            self.assertIn("podAffinity", spec["affinity"])
+            self.assertNotIn("topologySpreadConstraints", spec)
+
+    def test_fixed_segment_selector_without_policy_is_preserved(self):
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, _, text = self.run_script("submit.sh", INPUT_NODE_SELECTOR="board-type=OAM-810E,segment=SG-x")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(self.worker_manifest()["spec"]["nodeSelector"],
+                         {"board-type": "OAM-810E", "segment": "SG-x"})
+        self.assertNotIn("affinity", self.worker_manifest()["spec"])
+
+    def test_submit_rejects_invalid_segment_policy_before_creation(self):
+        board = "board-type=OAM-810E"
+        cases = [("2", selector, "same", "board-type=OAM-810E") for selector in
+                 ("board-type=ZW-M890P", "nic-type=cx8", "")]
+        cases.append(("2", board + ",segment=SG23", "same", "cannot set segment"))
+        cases.extend(("2", board, policy, "segment_policy must be") for policy in
+                     ("spread", "auto", "SAME", " same", "same\nsame", "same\r", "same;exit 0"))
+        cases.append(("2", board, "same", "cannot be combined"))
+        for count, selector, policy, message in cases:
+            with self.subTest(nnodes=count, selector=selector, policy=policy):
+                before = len(self.calls("kubectl"))
+                self.configure([pod(i, scheduled=EPOCH) for i in range(2)])
+                env = {"INPUT_NNODES": count, "INPUT_NODE_SELECTOR": selector,
+                       "INPUT_SEGMENT_POLICY": policy}
+                if message == "cannot be combined":
+                    env.update(INPUT_RACK_POLICY="spread", INPUT_RACK_COUNT="2",
+                               INPUT_NODE_SELECTOR="board-type=ZW-M890P")
+                rc, _, text = self.run_script("submit.sh", **env)
+                self.assertNotEqual(rc, 0, text)
+                self.assertIn(message, text)
+                self.assertFalse(any(call["args"][0] in ("create", "delete")
+                                     for call in self.calls("kubectl")[before:]))
+
+    def test_segment_policy_preserves_timeout_for_unschedulable_gang(self):
+        self.configure([pod(0), pod(1)])
+        rc, outputs, text = self.run_script(
+            "submit.sh", INPUT_NNODES="2", INPUT_SEGMENT_POLICY="same",
+            INPUT_NODE_SELECTOR="board-type=OAM-810E")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(outputs["job_status"], "timeout")
+        self.assertEqual(self.manifest("podgroup.yaml")["spec"]["minMember"], 2)
+        self.assertIn("timed out", text)
+        self.assertFalse(any(call["args"][0] in ("patch", "replace") for call in self.calls("kubectl")))
+
     def test_each_node_default_and_explicit_modes_preserve_resource_counts(self):
         for mode in (None, "each-node"):
             with self.subTest(mode=mode):
@@ -1260,7 +1388,7 @@ class LifecycleTests(unittest.TestCase):
                                 for item in container["env"]))
             self.assertEqual(container["resources"]["limits"]["alibabacloud.com/ppu"], "8")
             self.assertEqual(container["resources"]["limits"]["cpu"], "88")
-            self.assertEqual(container["resources"]["limits"]["memory"], "896Gi")
+            self.assertEqual(container["resources"]["limits"]["memory"], "800Gi")
             mounts = {item["mountPath"]: item for item in container["volumeMounts"]}
             self.assertIn("/run/cluster-config", mounts)
             self.assertIs(mounts["/run/cluster-config"]["readOnly"], True)
@@ -1775,7 +1903,9 @@ class LifecycleTests(unittest.TestCase):
         self.assert_reported(outputs, "cancelled", 2)
         self.secret()
         directory = Path(outputs["master_runtime_dir"])
-        directory.mkdir(parents=True)
+        # submit provisions the runtime dir runner-side; the test only needs it
+        # to exist with a marker so cleanup must remove it.
+        directory.mkdir(parents=True, exist_ok=True)
         (directory / "marker").touch()
         rc, cleaned, text = self.run_script(
             "cleanup.sh", INPUT_LAUNCH_MODE="master", INPUT_NNODES="2", MASTER_RUNTIME_DIR=str(directory),
@@ -1911,12 +2041,12 @@ class LifecycleTests(unittest.TestCase):
                     self.assertEqual(spec["nodeSelector"], {"board-type": expected_board, "pool": "fixture"})
                     resources = spec["containers"][0]["resources"]
                     self.assertEqual(resources["limits"]["cpu"], str(min(cards * 11, 176)))
-                    self.assertEqual(resources["limits"]["memory"], str(min(cards * 112, 1600)) + "Gi")
+                    self.assertEqual(resources["limits"]["memory"], str(min(cards * 100, 1600)) + "Gi")
                     for key in ("limits", "requests"):
                         self.assertEqual(resources[key]["alibabacloud.com/ppu"], str(cards))
 
     def test_810e_board_alias_preserves_explicit_limits(self):
-        for options, cpu, memory in (("cpus: 500m", "500m", "896Gi"),
+        for options, cpu, memory in (("cpus: 500m", "500m", "800Gi"),
                                      ("memory: 64Gi", "88", "64Gi"),
                                      ("cpus: 1.5\nmemory: 64Gi", "1.5", "64Gi")):
             with self.subTest(options=options):
@@ -2263,6 +2393,154 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(outputs["job_status"], "scheduled")
         self.assertEqual(outputs["deadline"], str(EPOCH + 59 + 120))
         self.assertEqual(outputs["task_racks"], '["rack-a","rack-a"]')
+
+    def test_mount_policy_ro_roots_run_dir_rw_and_explicit_volumes(self):
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script("submit.sh", GITHUB_RUN_ID="77", GITHUB_RUN_ATTEMPT="2")
+        self.assertEqual(rc, 0, text)
+        spec = self.worker_manifest(0)["spec"]
+        mounts = {m["mountPath"]: m for m in spec["containers"][0]["volumeMounts"]}
+        vols = {v["name"]: v for v in spec["volumes"]}
+        for root in ("/nas_aisw", "/mnt/wl_nas", "/wl_nas"):
+            self.assertIs(mounts[root]["readOnly"], True)
+            self.assertEqual(vols[mounts[root]["name"]]["hostPath"]["type"], "DirectoryOrCreate")
+        for view in (str(self.root / "rundir-mnt"), str(self.root / "rundir")):
+            self.assertNotIn("readOnly", mounts[view])
+            vol = vols[mounts[view]["name"]]["hostPath"]
+            self.assertEqual(vol["path"], str(self.root / "rundir"))
+            self.assertEqual(vol["type"], "DirectoryOrCreate")
+        self.assertNotIn("/mnt/wl_nas/devops/cache/openssh", mounts)
+
+        # Multi-node master + dmesg: action-owned rw mounts appear; ssh cache ro.
+        self.configure([pod(0, scheduled=EPOCH), pod(1, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script(
+            "submit.sh", INPUT_LAUNCH_MODE="master", INPUT_NNODES="2",
+            INPUT_DMESG_POLICY="always", GITHUB_RUN_ID="77", GITHUB_RUN_ATTEMPT="2")
+        self.assertEqual(rc, 0, text)
+        spec = self.worker_manifest(0)["spec"]
+        mounts = {m["mountPath"]: m for m in spec["containers"][0]["volumeMounts"]}
+        vols = {v["name"]: v for v in spec["volumes"]}
+        runtime = [m for m in mounts if m.startswith(str(self.runtime))]
+        self.assertEqual(len(runtime), 1)
+        self.assertNotIn("readOnly", mounts[runtime[0]])
+        self.assertEqual(vols[mounts[runtime[0]]["name"]]["hostPath"]["type"], "DirectoryOrCreate")
+        dmesg = f"/mnt{self.root}/dmesg/77-2/{outputs['job_name']}"
+        self.assertNotIn("readOnly", mounts[dmesg])
+        cache_path = f"{self.root}/cache/openssh"
+        self.assertIs(mounts[cache_path]["readOnly"], True)
+        self.assertEqual(vols[mounts[cache_path]["name"]]["hostPath"]["type"], "DirectoryOrCreate")
+
+        # Explicit declarations: rw under /nas_aisw (shared cache), ro submount,
+        # legacy two-part, spaces/'=' paths, and identical ro root dedup.
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script(
+            "submit.sh", GITHUB_RUN_ID="77", GITHUB_RUN_ATTEMPT="2",
+            INPUT_HOST_VOLUMES="/nas_aisw/vllmci_dgcache:/nas_aisw/vllmci_dgcache:rw,"
+                               "/data/in:/mnt/in:ro,/data/model cache:/mnt/model cache,"
+                               "/data/model=v1:/mnt/models=v1,/nas_aisw:/nas_aisw:ro")
+        self.assertEqual(rc, 0, text)
+        spec = self.worker_manifest(0)["spec"]
+        mounts = {m["mountPath"]: m for m in spec["containers"][0]["volumeMounts"]}
+        vols = {v["name"]: v for v in spec["volumes"]}
+        self.assertEqual(sum(1 for m in mounts if m == "/nas_aisw"), 1)
+        self.assertNotIn("readOnly", mounts["/nas_aisw/vllmci_dgcache"])
+        self.assertEqual(vols[mounts["/nas_aisw/vllmci_dgcache"]["name"]]["hostPath"]["type"], "DirectoryOrCreate")
+        self.assertIs(mounts["/mnt/in"]["readOnly"], True)
+        self.assertEqual(vols[mounts["/mnt/in"]["name"]]["hostPath"]["type"], "Directory")
+        self.assertNotIn("readOnly", mounts["/mnt/model cache"])
+        self.assertEqual(vols[mounts["/mnt/models=v1"]["name"]]["hostPath"]["path"], "/data/model=v1")
+
+        # Identical ro root declarations deduplicate instead of being rejected
+        # by the policy-subtree overlap guard.
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script(
+            "submit.sh", GITHUB_RUN_ID="77", GITHUB_RUN_ATTEMPT="2",
+            INPUT_HOST_VOLUMES="/wl_nas:/mnt/wl_nas:ro,/wl_nas:/wl_nas:ro")
+        self.assertEqual(rc, 0, text)
+        spec = self.worker_manifest(0)["spec"]
+        mounts = {m["mountPath"]: m for m in spec["containers"][0]["volumeMounts"]}
+        self.assertEqual(sum(1 for m in mounts if m == "/mnt/wl_nas"), 1)
+        self.assertEqual(sum(1 for m in mounts if m == "/wl_nas"), 1)
+
+    def test_mount_policy_privileged_exit_and_capability_normalization(self):
+        # privileged is a retained, author-approved exit from the mount boundary.
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script(
+            "submit.sh", CONTAINER_OPTIONS="privileged: true", GITHUB_RUN_ID="77", GITHUB_RUN_ATTEMPT="2")
+        self.assertEqual(rc, 0, text)
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script(
+            "submit.sh", CONTAINER_OPTIONS="privileged: true\ncap_add: SYS_ADMIN",
+            GITHUB_RUN_ID="77", GITHUB_RUN_ATTEMPT="2")
+        self.assertEqual(rc, 0, text)
+        # Non-privileged workers cannot gain mount-administration capabilities,
+        # regardless of case, prefix or list position.
+        for caps in ("sys_admin", "CAP_SYS_ADMIN", "ALL", "SYS_PTRACE, sys_admin"):
+            with self.subTest(caps=caps):
+                (self.root / "calls.jsonl").unlink(missing_ok=True)
+                self.configure([pod(0, scheduled=EPOCH)])
+                rc, outputs, text = self.run_script(
+                    "submit.sh", CONTAINER_OPTIONS=f"cap_add: {caps}",
+                    GITHUB_RUN_ID="77", GITHUB_RUN_ATTEMPT="2")
+                self.assertNotEqual(rc, 0)
+                self.assertFalse(any(call["args"][0] == "create" for call in self.calls("kubectl")))
+
+    def test_mount_policy_run_dir_preexisting_ownership(self):
+        # Pre-existing 0777 run dir (sibling job, other UID): no chmod, writability ok.
+        rundir = self.root / "rundir"
+        rundir.mkdir()
+        rundir.chmod(0o777)
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script("submit.sh", GITHUB_RUN_ID="77", GITHUB_RUN_ATTEMPT="2")
+        self.assertEqual(rc, 0, text)
+        # Pre-existing non-writable run dir must fail fast instead of chmod EPERM.
+        rundir.chmod(0o555)
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script("submit.sh", GITHUB_RUN_ID="77", GITHUB_RUN_ATTEMPT="2")
+        self.assertNotEqual(rc, 0)
+        rundir.chmod(0o777)
+
+    def test_mount_policy_rejects_invalid_declarations(self):
+        bad_cases = [
+            {"INPUT_HOST_VOLUMES": "/nas_aisw:/nas_aisw:rw"},
+            {"INPUT_HOST_VOLUMES": "/wl_nas:/mnt/wl_nas:rw"},
+            {"INPUT_HOST_VOLUMES": "/other:/nas_aisw:ro"},
+            {"INPUT_HOST_VOLUMES": "/a:/b:rx"},
+            {"INPUT_HOST_VOLUMES": "/a/../secret:/mnt/secret:ro"},
+            {"INPUT_HOST_VOLUMES": "relative:/mnt/rel:ro"},
+            {"INPUT_HOST_VOLUMES": "/a:/mnt/dup:ro,/b:/mnt/./dup:ro"},
+            {"INPUT_HOST_VOLUMES": "/a:/run/cluster/sub:ro"},
+            {"INPUT_HOST_VOLUMES": f"/a:{self.shm}:rw"},
+            {"INPUT_HOST_VOLUMES": f"/a:{self.shm}/sub:rw"},
+            {"INPUT_HOST_VOLUMES": f"/a:{self.runtime}/job-x:rw"},
+            {"INPUT_HOST_VOLUMES": f"/a:{self.root}/dmesg/77-1/job-x:rw"},
+            {"INPUT_HOST_VOLUMES": f"/a:{self.root}/cache/openssh:rw"},
+            {"INPUT_HOST_VOLUMES": f"/a:{self.root}/rundir-mnt:rw"},
+            {"INPUT_HOST_VOLUMES": f"/a:{self.root}/rundir:rw"},
+            {"INPUT_HOST_VOLUMES": "/a:/workspace/source:ro", "SOURCE_STAGE_DIR": "/wl_nas/devops/77-2/job-x/source.tar.gz"},
+            {"INPUT_HOST_VOLUMES": "/a:/mnt/wl_nas/devops/77-2/job-x:ro", "SOURCE_STAGE_DIR": "/wl_nas/devops/77-2/job-x/source.tar.gz"},
+            {"INPUT_HOST_VOLUMES": "/a:/mnt/in:ro", "SOURCE_STAGE_DIR": "/wl_nas/devops/77-2/job-x/source.tar.gz", "INPUT_SOURCE_DIR": "relative-source"},
+            {"INPUT_HOST_VOLUMES": "/wl_nas:/data:rw"},
+            {"INPUT_HOST_VOLUMES": "/:/data:rw"},
+            {"INPUT_HOST_VOLUMES": "/nas_aisw:/data:rw"},
+            {"INPUT_HOST_VOLUMES": f"{self.runtime}/job-x:/data:rw"},
+            {"INPUT_HOST_VOLUMES": f"{self.root}/cache/openssh:/data:rw"},
+            {"INPUT_HOST_VOLUMES": "/a:/mnt/in:ro", "SOURCE_STAGE_DIR": "/wl_nas/devops/77-2/job-x/source.tar.gz", "INPUT_SOURCE_DIR": "/nas_aisw/source"},
+            {"CONTAINER_OPTIONS": "cap_add: SYS_PTRACE,SYS_ADMIN"},
+            {"CONTAINER_OPTIONS": "cap_add: sys_admin"},
+            {"CONTAINER_OPTIONS": "cap_add: CAP_SYS_ADMIN"},
+            {"CONTAINER_OPTIONS": "cap_add: ALL"},
+            {"CONTAINER_OPTIONS": "cap_add: SYS_PTRACE, sys_admin"},
+            {"INPUT_HOST_VOLUMES": "/a:/b:"},
+        ]
+        for env_overrides in bad_cases:
+            with self.subTest(env=env_overrides):
+                (self.root / "calls.jsonl").unlink(missing_ok=True)
+                self.configure([pod(0, scheduled=EPOCH)])
+                rc, outputs, _ = self.run_script("submit.sh", GITHUB_RUN_ID="77", GITHUB_RUN_ATTEMPT="2", **env_overrides)
+                self.assertNotEqual(rc, 0)
+                self.assertEqual(outputs["job_status"], "failed")
+                self.assertFalse(any(call["args"][0] == "create" for call in self.calls("kubectl")))
 
 
 if __name__ == "__main__":

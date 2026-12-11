@@ -18,7 +18,7 @@ mkdir -p "$MANIFEST_DIR"
 
 log_info()  { echo "$*"; }
 log_warn()  { echo "[warn] $*"; }
-log_error() { echo "::error::$*"; }
+log_error() { echo "::error::$*" >&2; }
 
 set_output() {
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
@@ -27,7 +27,7 @@ set_output() {
     # hook cannot leave later step env echoes unmasked.
     if [ -n "${INPUT_LOG_DIR:-}" ]; then
       case "$1" in
-        master_runtime_dir|task_racks|task_pods|pod_queue|queue_reason)
+        master_runtime_dir|task_racks|task_segments|task_pods|pod_queue|queue_reason)
           case "$2" in
             ''|*[!0-9.]*)
               # Workflow commands decode %0A/%0D/%25; escape so the registered
@@ -58,6 +58,7 @@ set_output "occupied_ppu_card_hours" "0.0000"
 set_output "execution_ppu_card_hours" "0.0000"
 set_output "task_pods" ""
 set_output "task_racks" ""
+set_output "task_segments" ""
 set_output "workers_submitted" "false"
 
 FINAL_STATUS="failed"
@@ -157,6 +158,15 @@ if [ -n "$RACK_COUNT" ]; then
     exit 1
   fi
 fi
+SEGMENT_POLICY="${INPUT_SEGMENT_POLICY:-}"
+case "$SEGMENT_POLICY" in
+  ""|same) ;;
+  *) log_error "segment_policy must be empty or same"; exit 1 ;;
+esac
+if [ -n "$SEGMENT_POLICY" ] && { [ -n "$RACK_POLICY" ] || [ -n "$RACK_COUNT" ]; }; then
+  log_error "segment_policy cannot be combined with rack_policy or rack_count"
+  exit 1
+fi
 SOURCE_STAGE_DIR="${SOURCE_STAGE_DIR:-}"
 SOURCE_MOUNT_PATH="${INPUT_SOURCE_DIR:-/workspace/source}"
 CONTAINER_OPTIONS="${CONTAINER_OPTIONS:-}"
@@ -170,7 +180,9 @@ case "$DMESG_POLICY" in
     ;;
 esac
 
-# Default NAS mounts, shared by the pod spec and host_volumes deduplication.
+# Default NAS root mounts, shared by the pod spec and host_volumes deduplication.
+# Policy: always read-only (readOnly + hostPath type Directory); write access is
+# granted only by the policy rw mounts below or explicit host_volumes :rw.
 # Entry format: "volumeName|containerMountPath|hostPath"
 DEFAULT_NAS_VOLUMES=(
   "nas-aisw|/nas_aisw|/nas_aisw"
@@ -207,6 +219,17 @@ fi
 
 RUN_ID="${GITHUB_RUN_ID:-0}"
 RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-1}"
+# Unified storage policy (no input knobs): NAS roots are read-only for every
+# job; the run-scoped working directory plus action-owned runtime directories
+# are the only default write mounts. Any other write access must be declared
+# explicitly through host_volumes with :rw.
+RUN_DIR_HOST="/wl_nas/devops/${RUN_ID}-${RUN_ATTEMPT}"
+# Subtrees owned by the action policy; caller mounts must not shadow them.
+POLICY_RESERVED_SUBTREES=(
+  "/mnt/wl_nas/devops/runtime/master" "/wl_nas/devops/runtime/master"
+  "/mnt/wl_nas/devops/dmesg" "/wl_nas/devops/dmesg"
+  "/mnt/wl_nas/devops/cache/openssh" "/wl_nas/devops/cache/openssh"
+)
 # Workflow display name and the first matrix value, recorded so the dashboard can
 # distinguish matrix rows that share the same job key. jq emits each as a JSON
 # string literal (already required by this action) so quotes, tabs and newlines
@@ -385,6 +408,10 @@ if [ -n "$NODE_SELECTOR" ]; then
       log_error "node_selector cannot set icn-rack when rack_policy is used"
       exit 1
     fi
+    if [ "$_key" = "segment" ] && [ -n "$SEGMENT_POLICY" ]; then
+      log_error "node_selector cannot set segment when segment_policy is used"
+      exit 1
+    fi
     NODE_QUERY_SELECTOR+="${NODE_QUERY_SELECTOR:+,}${_key}=${_val}"
     _ns_items+="    ${_key}: \"${_val}\""$'\n'
   done
@@ -404,6 +431,23 @@ if [ -n "$RACK_POLICY" ]; then
     exit 1
   fi
   log_info "Rack policy: ${RACK_POLICY} (rack names selected by the scheduler)"
+fi
+
+if [ -n "$SEGMENT_POLICY" ]; then
+  if [ "$BOARD_TYPE" != "OAM-810E" ] && [ "$BOARD_TYPE" != "ZW-810E" ]; then
+    log_error "segment_policy requires board-type=OAM-810E or ZW-810E in node_selector; M890P nodes use rack_policy"
+    exit 1
+  fi
+  log_info "Segment policy: ${SEGMENT_POLICY} (segment selected by the scheduler)"
+fi
+
+TOPO_KIND="rack"
+TOPO_LABEL="icn-rack"
+TOPO_POLICY="$RACK_POLICY"
+if [ -n "$SEGMENT_POLICY" ]; then
+  TOPO_KIND="segment"
+  TOPO_LABEL="segment"
+  TOPO_POLICY="$SEGMENT_POLICY"
 fi
 
 # --- Parse container runtime options ---
@@ -438,7 +482,9 @@ if [ -n "$CONTAINER_OPTIONS" ]; then
   HOST_NETWORK=$(_co_opt_value 'host_network'); HOST_NETWORK="${HOST_NETWORK:-false}"
   DNS_POLICY=$(_co_opt_value 'dns_policy')
   SHM_SIZE=$(_co_opt_value 'shm_size')
-  CAP_ADD=$(_co_opt_value 'cap_add')
+  # Take the whole value after the key: awk '{print $2}' would silently drop
+  # list tokens after a space (e.g. "SYS_PTRACE, sys_admin"), hiding capabilities.
+  CAP_ADD=$(printf '%s\n' "$CONTAINER_OPTIONS" | grep -i "^[[:space:]]*cap_add:" | head -1 | sed 's/^[^:]*:[[:space:]]*//' | tr -d "\"'" || true)
   CPUS=$(_co_opt_value 'cpus'); [ -z "$CPUS" ] && CPUS=$(_co_opt_value 'cpu')
   MEMORY=$(_co_opt_value 'memory')
 
@@ -532,11 +578,11 @@ if [ -z "$MEMORY" ]; then
       MEMORY_MAX_GI=2048
       ;;
     OAM-810E|ZW-810E|"")
-      MEMORY_PER_PPU_GI=112
-      # Cap below the 1792Gi physical memory of 810E nodes: kubelet system-reserved
-      # leaves ~1743Gi allocatable, so a 16-card whole-node job requesting 1792Gi
-      # never fits and gang scheduling deadlocks. 1600Gi leaves headroom on the
-      # smallest 810E node while partial-node jobs (<=14 cards) stay unchanged.
+      MEMORY_PER_PPU_GI=100
+      # Per-card share of the whole-node cap (1600Gi / 16 cards) so a 16-card
+      # job requests exactly the cap. The cap stays below node allocatable to
+      # leave headroom for daemons and co-tenant jobs; requesting the full
+      # physical memory would deadlock gang scheduling.
       MEMORY_MAX_GI=1600
       ;;
     *)
@@ -576,6 +622,17 @@ if [ -n "$CAP_ADD" ]; then
     if ! [[ "$_cap" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
       log_error "container_options: cap_add contains an invalid capability name '${_cap}' (e.g. SYS_PTRACE,IPC_LOCK)"
       exit 1
+    fi
+    # Mount-administration capabilities would let a non-privileged worker remount
+    # the read-only NAS binds read-write; privileged workloads are an explicit,
+    # workflow-author-approved exit from the mount boundary instead.
+    if [ "$PRIVILEGED" != "true" ]; then
+      case "$_cap" in
+        SYS_ADMIN|CAP_SYS_ADMIN|ALL)
+          log_error "container_options: cap_add ${_cap} is incompatible with the read-only NAS mount policy for non-privileged workers"
+          exit 1
+          ;;
+      esac
     fi
     CAP_ADD_ITEMS+="            - ${_cap}"$'\n'
   done
@@ -622,39 +679,194 @@ if [ -n "$DNS_POLICY" ]; then
   _append_pod_option "dnsPolicy: ${DNS_POLICY}"
 fi
 
+_canonicalize_mount_path() {
+  local _label=$1 _raw=$2
+  if [ -z "$_raw" ] || [[ ! "$_raw" =~ ^/ ]] || [[ "$_raw" =~ [[:cntrl:]] ]]; then
+    log_error "${_label}: invalid absolute path '${_raw}'"
+    exit 1
+  fi
+  local _old_ifs="$IFS" _seg
+  local _segs=() _out=()
+  IFS='/' read -ra _segs <<< "$_raw"
+  IFS="$_old_ifs"
+  for _seg in "${_segs[@]+"${_segs[@]}"}"; do
+    case "$_seg" in
+      ""|".") continue ;;
+      "..")
+        log_error "${_label}: invalid absolute path '${_raw}'"
+        exit 1
+        ;;
+      *) _out+=("$_seg") ;;
+    esac
+  done
+  if [ "${#_out[@]}" -eq 0 ]; then
+    log_error "${_label}: root mount path '/' is not allowed"
+    exit 1
+  fi
+  local _joined=""
+  for _seg in "${_out[@]}"; do
+    _joined+="/${_seg}"
+  done
+  printf '%s' "$_joined"
+}
+
+_paths_overlap() {
+  local _a=$1 _b=$2
+  [ "$_a" = "$_b" ] || [[ "$_a" == "$_b"/* ]] || [[ "$_b" == "$_a"/* ]]
+}
+
+_RESERVED_RUNTIME_MOUNTS=(
+  "/dev/shm"
+  "/run/cluster"
+  "/run/cluster-config"
+)
+
+_canon_source_mount=""
+_stage_tarball_dir=""
+if [ -n "$SOURCE_STAGE_DIR" ]; then
+  if [[ "$SOURCE_MOUNT_PATH" == /* ]]; then
+    _canon_source_mount=$(_canonicalize_mount_path "source_dir" "$SOURCE_MOUNT_PATH")
+    for _reserved in "${_RESERVED_RUNTIME_MOUNTS[@]}"; do
+      if _paths_overlap "$_canon_source_mount" "$_reserved"; then
+        log_error "source_dir '${_canon_source_mount}' overlaps runtime-owned mount '${_reserved}'"
+        exit 1
+      fi
+    done
+  elif [ -n "$HOST_VOLUMES" ]; then
+    log_error "source_dir must be an absolute path when source staging is combined with host_volumes (got '${SOURCE_MOUNT_PATH}')"
+    exit 1
+  fi
+  if [[ "$SOURCE_STAGE_DIR" == /wl_nas/* ]]; then
+    _stage_tarball_dir=$(_canonicalize_mount_path "SOURCE_STAGE_DIR parent" "$(dirname "/mnt/wl_nas/${SOURCE_STAGE_DIR#/wl_nas/}")")
+  elif [[ "$SOURCE_STAGE_DIR" == /* ]]; then
+    _stage_tarball_dir=$(_canonicalize_mount_path "SOURCE_STAGE_DIR parent" "$(dirname "$SOURCE_STAGE_DIR")")
+  fi
+fi
+
 HOST_VOLUME_MOUNTS=""
 HOST_VOLUME_DEFS=""
+_rw_container_paths="|"
 if [ -n "$HOST_VOLUMES" ]; then
   _vol_idx=0
+  _seen_container_paths="|"
   IFS=',' read -ra _vol_pairs <<< "$HOST_VOLUMES"
   for _pair in "${_vol_pairs[@]}"; do
+    _pair=$(printf '%s' "$_pair" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
     [ -z "$_pair" ] && continue
-    _host_path="${_pair%%:*}"
-    _container_path="${_pair#*:}"
-    if [ -z "$_host_path" ] || [ -z "$_container_path" ]; then
-      log_error "Invalid host_volumes format: '${_pair}'; expected /host/path:/container/path"
+    # A trailing empty mode segment (e.g. an empty env expansion) must fail
+    # validation instead of silently defaulting to rw.
+    case "$_pair" in
+      *:)
+        log_error "Invalid host_volumes format: '${_pair}'; empty mount mode segment"
+        exit 1
+        ;;
+    esac
+    IFS=':' read -ra _parts <<< "$_pair"
+    if [ "${#_parts[@]}" -lt 2 ] || [ "${#_parts[@]}" -gt 3 ]; then
+      log_error "Invalid host_volumes format: '${_pair}'; expected /host/path:/container/path[:ro|:rw]"
       exit 1
     fi
-    # Filter paths that duplicate default NAS mounts.
+    _host_path=$(_canonicalize_mount_path "host_volumes host path" "${_parts[0]}")
+    _container_path=$(_canonicalize_mount_path "host_volumes container path" "${_parts[1]}")
+    _vol_mode="${_parts[2]:-rw}"
+    _vol_mode=$(printf '%s' "$_vol_mode" | tr '[:upper:]' '[:lower:]')
+    case "$_vol_mode" in
+      ro|rw) ;;
+      *)
+        log_error "Invalid host_volumes mount mode in '${_pair}'; expected ro or rw"
+        exit 1
+        ;;
+    esac
+    # NAS roots are policy read-only: an identical ro declaration deduplicates,
+    # anything else at a root path (rw mode or different host) is rejected.
     _is_default=false
     for _def_entry in "${DEFAULT_NAS_VOLUMES[@]}"; do
-      _def_path="${_def_entry#*|}"; _def_path="${_def_path%%|*}"
-      if [ "$_container_path" = "$_def_path" ]; then
-        _is_default=true
-        break
+      IFS='|' read -r _def_name _def_cpath _def_hpath <<< "$_def_entry"
+      if [ "$_container_path" = "$_def_cpath" ]; then
+        if [ "$_host_path" = "$_def_hpath" ] && [ "$_vol_mode" = "ro" ]; then
+          _is_default=true
+          break
+        fi
+        log_error "host_volumes entry '${_pair}' conflicts with the read-only policy root ${_def_cpath}; roots cannot be remounted read-write"
+        exit 1
       fi
     done
     if [ "$_is_default" = true ]; then
-      log_warn "host_volumes entry '${_pair}' uses default mount path ${_container_path}; skipped to avoid duplication."
+      _seen_container_paths+="${_container_path}|"
+      log_warn "host_volumes entry '${_pair}' matches the read-only policy root ${_container_path}; skipped to avoid duplication."
       continue
     fi
+    # A rw mount whose HOST path is a NAS root (or an ancestor of one) would
+    # alias the whole root read-write at another destination; likewise rw
+    # aliases of action-owned policy directories are rejected.
+    if [ "$_vol_mode" = "rw" ]; then
+      for _def_entry in "${DEFAULT_NAS_VOLUMES[@]}"; do
+        IFS='|' read -r _def_name _def_cpath _def_hpath <<< "$_def_entry"
+        if [ "$_host_path" = "$_def_hpath" ] || [[ "$_def_hpath" == "$_host_path"/* ]]; then
+          log_error "host_volumes entry '${_pair}' would remount a read-only NAS root (or its ancestor) read-write at '${_container_path}'"
+          exit 1
+        fi
+      done
+      for _reserved in "${POLICY_RESERVED_SUBTREES[@]}"; do
+        if _paths_overlap "$_host_path" "$_reserved"; then
+          log_error "host_volumes entry '${_pair}' would alias an action-owned policy directory read-write at '${_container_path}'"
+          exit 1
+        fi
+      done
+      _rw_container_paths+="|${_container_path}"
+    fi
+    for _reserved in "${_RESERVED_RUNTIME_MOUNTS[@]}"; do
+      if _paths_overlap "$_container_path" "$_reserved"; then
+        log_error "host_volumes container path '${_container_path}' overlaps runtime-owned mount '${_reserved}'"
+        exit 1
+      fi
+    done
+    for _reserved in "${POLICY_RESERVED_SUBTREES[@]}"; do
+      if _paths_overlap "$_container_path" "$_reserved"; then
+        log_error "host_volumes container path '${_container_path}' overlaps action-owned policy mount '${_reserved}'"
+        exit 1
+      fi
+    done
+    # The run working directory is already mounted rw by policy in both views;
+    # a second mount at the same container path would be an invalid duplicate
+    # mountPath in the pod spec. Subpaths remain declarable.
+    case "$_container_path" in
+      "/mnt/wl_nas/devops/${RUN_ID}-${RUN_ATTEMPT}"|"/wl_nas/devops/${RUN_ID}-${RUN_ATTEMPT}")
+        log_error "host_volumes container path '${_container_path}' is already provided rw by the storage policy"
+        exit 1
+        ;;
+    esac
+    if [ -n "$_canon_source_mount" ] && _paths_overlap "$_container_path" "$_canon_source_mount"; then
+      log_error "host_volumes container path '${_container_path}' overlaps staged source path '${_canon_source_mount}'"
+      exit 1
+    fi
+    if [ -n "$_stage_tarball_dir" ] && _paths_overlap "$_container_path" "$_stage_tarball_dir"; then
+      log_error "host_volumes container path '${_container_path}' overlaps staged source directory '${_stage_tarball_dir}'"
+      exit 1
+    fi
+    case "$_seen_container_paths" in
+      *"|${_container_path}|"*)
+        log_error "host_volumes contains duplicate container path '${_container_path}'"
+        exit 1
+        ;;
+    esac
+    _seen_container_paths+="${_container_path}|"
     _vol_name="host-vol-${_vol_idx}"
+    _escaped_container_path=$(yaml_escape_value "$_container_path")
+    _escaped_host_path=$(yaml_escape_value "$_host_path")
     HOST_VOLUME_MOUNTS+="        - name: ${_vol_name}"$'\n'
-    HOST_VOLUME_MOUNTS+="          mountPath: ${_container_path}"$'\n'
+    HOST_VOLUME_MOUNTS+="          mountPath: \"${_escaped_container_path}\""$'\n'
+    if [ "$_vol_mode" = "ro" ]; then
+      HOST_VOLUME_MOUNTS+="          readOnly: true"$'\n'
+    fi
     HOST_VOLUME_DEFS+="    - name: ${_vol_name}"$'\n'
     HOST_VOLUME_DEFS+="      hostPath:"$'\n'
-    HOST_VOLUME_DEFS+="        path: ${_host_path}"$'\n'
-    HOST_VOLUME_DEFS+="        type: DirectoryOrCreate"$'\n'
+    HOST_VOLUME_DEFS+="        path: \"${_escaped_host_path}\""$'\n'
+    if [ "$_vol_mode" = "ro" ]; then
+      HOST_VOLUME_DEFS+="        type: Directory"$'\n'
+    else
+      HOST_VOLUME_DEFS+="        type: DirectoryOrCreate"$'\n'
+    fi
     _vol_idx=$(( _vol_idx + 1 ))
   done
   HOST_VOLUME_MOUNTS="${HOST_VOLUME_MOUNTS%$'\n'}"
@@ -662,6 +874,33 @@ if [ -n "$HOST_VOLUMES" ]; then
   log_info "Parsed host_volumes:"
   echo "${HOST_VOLUME_MOUNTS}" >&2
   echo "${HOST_VOLUME_DEFS}" >&2
+fi
+
+# A staged source_dir under a read-only NAS root cannot be extracted into;
+# allow container-local paths, the run working directory, or explicit rw mounts.
+if [ -n "$_canon_source_mount" ]; then
+  _dest_rw=false
+  case "$_canon_source_mount" in
+    "/mnt/wl_nas/devops/${RUN_ID}-${RUN_ATTEMPT}"/*|"/wl_nas/devops/${RUN_ID}-${RUN_ATTEMPT}"/*) _dest_rw=true ;;
+  esac
+  _old_ifs="$IFS"
+  IFS='|'
+  for _rw in $_rw_container_paths; do
+    [ -n "$_rw" ] || continue
+    if [ "$_canon_source_mount" = "$_rw" ] || [[ "$_canon_source_mount" == "$_rw"/* ]]; then
+      _dest_rw=true
+    fi
+  done
+  IFS="$_old_ifs"
+  if [ "$_dest_rw" = false ]; then
+    for _def_entry in "${DEFAULT_NAS_VOLUMES[@]}"; do
+      IFS='|' read -r _def_name _def_cpath _def_hpath <<< "$_def_entry"
+      if _paths_overlap "$_canon_source_mount" "$_def_cpath"; then
+        log_error "source_dir '${_canon_source_mount}' is under a read-only NAS root; use a container-local path, the run working directory, or an explicit :rw mount"
+        exit 1
+      fi
+    done
+  fi
 fi
 
 # --- Inject extraction of the source tarball from NAS ---
@@ -929,13 +1168,13 @@ AFFINITY_EOF
 )
 fi
 
-RACK_TOPOLOGY_YAML=""
-RACK_NODE_MATCH_YAML="                operator: Exists"
+TOPO_SPREAD_YAML=""
+TOPO_NODE_MATCH_YAML="                operator: Exists"
 if [ -n "$RACK_COUNT" ]; then
-  RACK_NODE_MATCH_YAML="                operator: In
+  TOPO_NODE_MATCH_YAML="                operator: In
                 values: ${SELECTED_RACKS}"
 fi
-if [ -n "$RACK_POLICY" ]; then
+if [ -n "$TOPO_POLICY" ]; then
   if [ -z "$POD_AFFINITY_YAML" ]; then
     POD_AFFINITY_YAML="  affinity:"
   fi
@@ -944,21 +1183,21 @@ if [ -n "$RACK_POLICY" ]; then
       requiredDuringSchedulingIgnoredDuringExecution:
         nodeSelectorTerms:
           - matchExpressions:
-              - key: icn-rack
-${RACK_NODE_MATCH_YAML}"
-  if [ "$RACK_POLICY" = same ] && [ "$NNODES" -gt 1 ]; then
+              - key: ${TOPO_LABEL}
+${TOPO_NODE_MATCH_YAML}"
+  if [ "$TOPO_POLICY" = same ] && [ "$NNODES" -gt 1 ]; then
     POD_AFFINITY_YAML+="
     podAffinity:
       requiredDuringSchedulingIgnoredDuringExecution:
         - labelSelector:
             matchLabels:
               ppu-job: \"${JOB_NAME}\"
-          topologyKey: icn-rack"
-  elif [ "$RACK_POLICY" = spread ]; then
-    RACK_TOPOLOGY_YAML="  topologySpreadConstraints:
+          topologyKey: ${TOPO_LABEL}"
+  elif [ "$TOPO_POLICY" = spread ]; then
+    TOPO_SPREAD_YAML="  topologySpreadConstraints:
     - maxSkew: 1
       minDomains: ${RACK_COUNT:-2}
-      topologyKey: icn-rack
+      topologyKey: ${TOPO_LABEL}
       whenUnsatisfiable: DoNotSchedule
       nodeAffinityPolicy: Honor
       nodeTaintsPolicy: Honor
@@ -969,19 +1208,88 @@ ${RACK_NODE_MATCH_YAML}"
 fi
 
 # Generate NAS volumeMounts and volumes in the pod spec dynamically from DEFAULT_NAS_VOLUMES.
+# Policy: roots are read-only; the run working directory and action-owned
+# runtime directories below are the only default write mounts.
 DEFAULT_NAS_VOLUME_MOUNTS=""
 DEFAULT_NAS_VOLUME_DEFS=""
 for _def_entry in "${DEFAULT_NAS_VOLUMES[@]}"; do
   IFS='|' read -r _vname _mpath _hpath <<< "$_def_entry"
   DEFAULT_NAS_VOLUME_MOUNTS+="        - name: ${_vname}"$'\n'
   DEFAULT_NAS_VOLUME_MOUNTS+="          mountPath: ${_mpath}"$'\n'
+  DEFAULT_NAS_VOLUME_MOUNTS+="          readOnly: true"$'\n'
   DEFAULT_NAS_VOLUME_DEFS+="    - name: ${_vname}"$'\n'
   DEFAULT_NAS_VOLUME_DEFS+="      hostPath:"$'\n'
   DEFAULT_NAS_VOLUME_DEFS+="        path: ${_hpath}"$'\n'
+  # DirectoryOrCreate: nodes without the NAS mount point must still start the
+  # pod (empty ro dir); Directory would FailedMount them into ContainerCreating.
   DEFAULT_NAS_VOLUME_DEFS+="        type: DirectoryOrCreate"$'\n'
 done
 DEFAULT_NAS_VOLUME_MOUNTS="${DEFAULT_NAS_VOLUME_MOUNTS%$'\n'}"
 DEFAULT_NAS_VOLUME_DEFS="${DEFAULT_NAS_VOLUME_DEFS%$'\n'}"
+
+# Provision policy write directories on the runner side: kubelet-created
+# DirectoryOrCreate dirs would be root-owned 0755 and unwritable for non-root
+# workers. The runner has NAS write access; workers only get the mounts.
+_run_dir_preexisting=false
+[ -d "$RUN_DIR_HOST" ] && _run_dir_preexisting=true
+mkdir -p "$RUN_DIR_HOST" 2>/dev/null || {
+  log_error "Unable to create the run working directory on NAS"
+  exit 1
+}
+if [ "$_run_dir_preexisting" = false ]; then
+  chmod 0777 "$RUN_DIR_HOST" 2>/dev/null || log_warn "run working directory chmod skipped (non-owner)"
+fi
+[ -w "$RUN_DIR_HOST" ] || {
+  log_error "Run working directory exists but is not writable by the runner"
+  exit 1
+}
+# Best-effort: historical dmesg/runtime parents may be root-owned on NAS and
+# deny the runner mkdir/chmod; the in-pod collector/prepare-master then create
+# them as before (root workers), so provisioning must not block submission.
+if [ "$DMESG_POLICY" != "never" ]; then
+  _dmesg_host="/wl_nas/devops/dmesg/${RUN_ID}-${RUN_ATTEMPT}/${JOB_NAME}"
+  if ! { mkdir -p "$_dmesg_host" && chmod 0777 "$_dmesg_host"; } 2>/dev/null; then
+    log_warn "dmesg directory provisioning skipped (NAS DAC); collector creates it in-pod"
+  fi
+fi
+if [ "$MASTER_MULTI" = true ]; then
+  _runtime_host="/wl_nas/devops/runtime/master/${MASTER_JOB_ID}"
+  if ! { mkdir -p "$_runtime_host" && chmod 0777 "$_runtime_host"; } 2>/dev/null; then
+    log_warn "master runtime provisioning skipped (NAS DAC); prepare-master creates it runner-side"
+  fi
+fi
+
+POLICY_VOLUME_MOUNTS=""
+POLICY_VOLUME_DEFS=""
+_append_policy_mount() {
+  local _name=$1 _mpath=$2 _hpath=$3 _mode=$4 _type=${5:-}
+  POLICY_VOLUME_MOUNTS+="        - name: ${_name}"$'\n'
+  POLICY_VOLUME_MOUNTS+="          mountPath: ${_mpath}"$'\n'
+  if [ "$_mode" = ro ]; then
+    POLICY_VOLUME_MOUNTS+="          readOnly: true"$'\n'
+  fi
+  POLICY_VOLUME_DEFS+="    - name: ${_name}"$'\n'
+  POLICY_VOLUME_DEFS+="      hostPath:"$'\n'
+  POLICY_VOLUME_DEFS+="        path: ${_hpath}"$'\n'
+  if [ -z "$_type" ]; then
+    if [ "$_mode" = ro ]; then _type=Directory; else _type=DirectoryOrCreate; fi
+  fi
+  POLICY_VOLUME_DEFS+="        type: ${_type}"$'\n'
+}
+# Run-scoped working directory: default rw in both NAS views, no declaration needed.
+_append_policy_mount cluster-run-dir-mnt "/mnt/wl_nas/devops/${RUN_ID}-${RUN_ATTEMPT}" "$RUN_DIR_HOST" rw
+_append_policy_mount cluster-run-dir-direct "/wl_nas/devops/${RUN_ID}-${RUN_ATTEMPT}" "$RUN_DIR_HOST" rw
+if [ "$MASTER_MULTI" = true ]; then
+  _append_policy_mount cluster-master-runtime "/mnt/wl_nas/devops/runtime/master/${MASTER_JOB_ID}" "/wl_nas/devops/runtime/master/${MASTER_JOB_ID}" rw
+fi
+if [ "$DMESG_POLICY" != "never" ]; then
+  _append_policy_mount cluster-dmesg "$DMESG_DIR_IN_POD" "/wl_nas/devops/dmesg/${RUN_ID}-${RUN_ATTEMPT}/${JOB_NAME}" rw
+fi
+if [ "$LAUNCH_MODE" = "master" ]; then
+  _append_policy_mount cluster-ssh-cache /mnt/wl_nas/devops/cache/openssh /wl_nas/devops/cache/openssh ro DirectoryOrCreate
+fi
+POLICY_VOLUME_MOUNTS="${POLICY_VOLUME_MOUNTS%$'\n'}"
+POLICY_VOLUME_DEFS="${POLICY_VOLUME_DEFS%$'\n'}"
 
 MASTER_ADDR="${JOB_NAME}-worker-0.${JOB_NAME}.${NAMESPACE}.svc.cluster.local"
 [ "$SINGLE_MODE" = true ] && MASTER_ADDR="127.0.0.1"
@@ -1029,7 +1337,7 @@ spec:
   restartPolicy: Never
 ${MASTER_POD_OPTIONS}
 ${POD_AFFINITY_YAML}
-${RACK_TOPOLOGY_YAML}
+${TOPO_SPREAD_YAML}
 ${NODE_SELECTOR_YAML}
 ${POD_LEVEL_OPTIONS_YAML}
   dnsConfig:
@@ -1105,6 +1413,7 @@ ${SECURITY_CONTEXT_YAML}
         - name: dshm
           mountPath: /dev/shm
 ${DEFAULT_NAS_VOLUME_MOUNTS}
+${POLICY_VOLUME_MOUNTS}
 ${HOST_VOLUME_MOUNTS}
 ${MASTER_VOLUME_MOUNTS}
   volumes:
@@ -1113,6 +1422,7 @@ ${MASTER_VOLUME_MOUNTS}
         medium: Memory
         sizeLimit: ${SHM_SIZE_LIMIT}
 ${DEFAULT_NAS_VOLUME_DEFS}
+${POLICY_VOLUME_DEFS}
 ${HOST_VOLUME_DEFS}
 ${MASTER_VOLUME_DEFS}
 POD_EOF
@@ -1181,19 +1491,19 @@ while true; do
         fi
       ) 9> "${TASK_FILE}.lock"
     fi
-    if [ -n "$RACK_POLICY" ]; then
-      RACK_MAP_FILE="$MANIFEST_DIR/node-racks.json"
-      if kube_request get nodes -o json | jq -c '
-        .items | map({key: .metadata.name, value: .metadata.labels["icn-rack"]}) | from_entries' > "$RACK_MAP_FILE"; then
-        printf '%s' "$POD_SNAPSHOT" | jq -r --slurpfile racks "$RACK_MAP_FILE" '
-          ($racks[0] // {}) as $map |
-          .items[] | "Pod \(.metadata.name) -> Node: \(.spec.nodeName) (icn-rack=\($map[.spec.nodeName] // "unknown"))"'
-        TASK_RACKS=$(printf '%s' "$POD_SNAPSHOT" | jq -c --slurpfile racks "$RACK_MAP_FILE" '
-          ($racks[0] // {}) as $map |
+    if [ -n "$TOPO_POLICY" ]; then
+      TOPO_MAP_FILE="$MANIFEST_DIR/node-topo.json"
+      if kube_request get nodes -o json | jq -c --arg label "$TOPO_LABEL" '
+        .items | map({key: .metadata.name, value: .metadata.labels[$label]}) | from_entries' > "$TOPO_MAP_FILE"; then
+        printf '%s' "$POD_SNAPSHOT" | jq -r --slurpfile topo "$TOPO_MAP_FILE" --arg label "$TOPO_LABEL" '
+          ($topo[0] // {}) as $map |
+          .items[] | "Pod \(.metadata.name) -> Node: \(.spec.nodeName) (\($label)=\($map[.spec.nodeName] // "unknown"))"'
+        TASK_TOPO=$(printf '%s' "$POD_SNAPSHOT" | jq -c --slurpfile topo "$TOPO_MAP_FILE" '
+          ($topo[0] // {}) as $map |
           [.items | sort_by(.metadata.labels["worker-index"] | tonumber)[] | $map[.spec.nodeName] // ""]')
-        set_output "task_racks" "$TASK_RACKS"
+        set_output "task_${TOPO_KIND}s" "$TASK_TOPO"
       else
-        log_warn "Could not read node rack labels; printing node placement only"
+        log_warn "Could not read node ${TOPO_KIND} labels; printing node placement only"
         printf '%s' "$POD_SNAPSHOT" | jq -r '.items[] | "Pod \(.metadata.name) -> Node: \(.spec.nodeName)"'
       fi
     else
