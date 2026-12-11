@@ -1473,6 +1473,75 @@ class StagingTests(unittest.TestCase):
 
         action_text = (ACTION / "action.yml").read_text()
         self.assertIn("CLUSTER_RUN_SUBMIT_OUTCOME: ${{ steps.submit.outcome }}", action_text)
+        self.assertIn("CLUSTER_RUN_WORKERS_SUBMITTED: ${{ steps.submit.outputs.workers_submitted }}", action_text)
+
+    def test_cleanup_preserves_nonzero_worker_snapshot_skips_unsubmitted_workers_and_filters_pod_invocation(self):
+        self.fake("kubectl")
+        self.fake("timeout")
+        w1 = {"metadata": {"name": "fixture-job-worker-1", "uid": "cur-1"}}
+        old_pod = {"metadata": {"name": "fixture-job-worker-0", "uid": "old-0",
+                                "annotations": {"cluster-run.t-head.cn/invocation-id": "prev-inv"}}}
+        cur_pod = {"metadata": {"name": "fixture-job-worker-0", "uid": "cur-0",
+                                "annotations": {"cluster-run.t-head.cn/invocation-id": "cur-inv"}}}
+        old_ev = {"involvedObject": {"kind": "Pod", "name": "fixture-job-worker-0", "uid": "old-0"}}
+        cur_ev = {"involvedObject": {"kind": "Pod", "name": "fixture-job-worker-0", "uid": "cur-0"}}
+        report = [self.bash, str(ACTION / "scripts" / "report-job.sh")]
+        paths = {"python": self.env["PATH"], "jq": self.snapshot_path_without_python3()}
+        for backend, path in paths.items():
+            # 1. report-job wrote only pod-status-worker-1.json (no worker-0); cleanup with pods=[] must preserve it.
+            with self.subTest(backend=backend, scenario="worker1_only_preserved"):
+                log_dir = self.root.resolve() / f"{backend}-w1only"
+                snap_dir = log_dir / "fixture-job"
+                self.fixture(pods_json=[w1], events=[])
+                rep_env = dict(self.env, PATH=path, INPUT_LOG_DIR=str(log_dir), JOB_START_TIME="1764460800",
+                               JOB_STATUS="failed", CLUSTER_RUN_INVOCATION_ID="w1-inv")
+                res = subprocess.run(report, env=rep_env, text=True, capture_output=True, timeout=20)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                w1_file = snap_dir / "pod-status-worker-1.json"
+                self.assertEqual(json.loads(w1_file.read_text()), w1)
+                self.assertEqual((snap_dir / ".pod-snapshot-stamp").read_text(), "1234:1:w1-inv")
+                self.fixture(pods_json=[], events=[])
+                requests = self.cleanup_requests_before_delete(
+                    PATH=path, INPUT_LOG_DIR=str(log_dir), CLUSTER_RUN_INVOCATION_ID="w1-inv"
+                )
+                self.assertEqual(requests, [])
+                self.assertEqual(json.loads(w1_file.read_text()), w1)
+                self.assertEqual(list(snap_dir.glob(".pod-snapdir-*")), [])
+
+            # 2. CLUSTER_RUN_WORKERS_SUBMITTED=false clears stale snapshots with zero kubectl snapshot calls.
+            with self.subTest(backend=backend, scenario="workers_not_submitted"):
+                log_dir = self.root.resolve() / f"{backend}-unsub"
+                snap_dir = log_dir / "fixture-job"
+                snap_dir.mkdir(parents=True)
+                (snap_dir / "pod-status.json").write_text('{"old":true}')
+                (snap_dir / ".pod-snapshot-stamp").write_text("1234:1:prev")
+                self.fixture(pods_json=[old_pod], events=[old_ev])
+                requests = self.cleanup_requests_before_delete(
+                    PATH=path, INPUT_LOG_DIR=str(log_dir), CLUSTER_RUN_INVOCATION_ID="cur-inv",
+                    CLUSTER_RUN_WORKERS_SUBMITTED="false",
+                )
+                self.assertEqual(requests, [])
+                self.assertFalse((snap_dir / "pod-status.json").exists())
+                self.assertFalse((snap_dir / ".pod-snapshot-stamp").exists())
+
+            # 3. Pods annotated with a prior invocation-id are filtered out from capture & events.
+            with self.subTest(backend=backend, scenario="invocation_annotation_filter"):
+                log_dir = self.root.resolve() / f"{backend}-invfilter"
+                self.fixture(pods_json=[old_pod, cur_pod], events=[old_ev, cur_ev])
+                requests = self.cleanup_requests_before_delete(
+                    PATH=path, INPUT_LOG_DIR=str(log_dir), CLUSTER_RUN_INVOCATION_ID="cur-inv",
+                    CLUSTER_RUN_WORKERS_SUBMITTED="true",
+                )
+                self.assertEqual([args[:2] for args in requests], [["get", "pods"], ["get", "events"]])
+                snap_dir = log_dir / "fixture-job"
+                self.assertEqual(json.loads((snap_dir / "pod-status.json").read_text()), cur_pod)
+                self.assertEqual(json.loads((snap_dir / "pod-events.json").read_text()), [cur_ev])
+                self.assertEqual(list(snap_dir.glob(".pod-snapdir-*")), [])
+
+        submit_text = (ACTION / "scripts" / "submit.sh").read_text()
+        self.assertIn('set_output "workers_submitted" "false"', submit_text)
+        self.assertIn('set_output "workers_submitted" "true"', submit_text)
+        self.assertIn('cluster-run.t-head.cn/invocation-id', submit_text)
 
     def test_snapshot_clear_without_python3_or_jq_does_not_follow_symlinks(self):
         self.fake("timeout")

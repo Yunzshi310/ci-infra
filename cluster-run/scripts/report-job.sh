@@ -4,7 +4,7 @@ set -euo pipefail
 # Best effort on runners without Python. Pin the checked directory as cwd;
 # never reopen the absolute log path after a kubectl request.
 pod_snapshot_jq() {
-  local mode=$1 budget=$2 namespace=$3 stamp=$4
+  local mode=$1 budget=$2 namespace=$3 stamp=$4 invocation_id=${5:-}
   local dir=${INPUT_LOG_DIR:-} job=${JOB_NAME:-} workspace part path=""
   local status_file=pod-status.json events_file=pod-events.json stamp_file=.pod-snapshot-stamp
   local pods events workers index pod worker_zero="" deadline
@@ -21,10 +21,23 @@ pod_snapshot_jq() {
   }
 
   snapshot_current() {
-    local actual=""
-    [ ! -L "$status_file" ] && [ -f "$status_file" ] || return 1
-    [ -n "$stamp" ] || return 0
+    local actual="" has_worker=false file
+    if [ -z "$stamp" ]; then
+      [ ! -L "$status_file" ] && [ -f "$status_file" ]
+      return
+    fi
     [ ! -L "$stamp_file" ] && [ -f "$stamp_file" ] || return 1
+    if [ ! -L "$status_file" ] && [ -f "$status_file" ]; then
+      has_worker=true
+    else
+      for file in pod-status-worker-*.json; do
+        if [ ! -L "$file" ] && [ -f "$file" ]; then
+          has_worker=true
+          break
+        fi
+      done
+    fi
+    [ "$has_worker" = true ] || return 1
     # Read to EOF without dropping trailing newlines or accepting NUL bytes.
     if IFS= read -r -d '' actual < "$stamp_file"; then
       return 1
@@ -33,15 +46,18 @@ pod_snapshot_jq() {
   }
 
   snapshot_write() {
-    local file=$1 data=$2 tmp
+    local file=$1 data=$2 stage_dir
     local -a move=(-f)
     case "$OSTYPE" in linux*) move+=(-T) ;; darwin*) move+=(-h) ;; esac
-    tmp=$(mktemp .pod-snapshot-XXXXXXXX) || return 1
-    if chmod 0600 "$tmp" && printf '%s' "$data" > "$tmp" &&
-       [ ! -L "$file" ] && [ ! -d "$file" ] && mv "${move[@]}" -- "$tmp" "$file"; then
+    # Write inside a fresh 0700 staging directory under umask 077 so the
+    # payload path cannot be replaced in a shared task directory before write.
+    stage_dir=$(mktemp -d .pod-snapdir-XXXXXXXX) || return 1
+    if printf '%s' "$data" > "$stage_dir/payload" &&
+       [ ! -L "$file" ] && [ ! -d "$file" ] && mv "${move[@]}" -- "$stage_dir/payload" "$file"; then
+      rmdir -- "$stage_dir" 2>/dev/null || rm -rf -- "$stage_dir" 2>/dev/null || true
       return 0
     fi
-    rm -f -- "$tmp"
+    rm -rf -- "$stage_dir"
     return 1
   }
 
@@ -92,6 +108,11 @@ pod_snapshot_jq() {
   elif [ "$mode" = capture ]; then
     if snapshot_current; then return 0; fi
     pods=$(snapshot_items pods -l "ppu-job=$job") || return 0
+    if [ -n "$invocation_id" ]; then
+      pods=$(jq -ce --arg inv "$invocation_id" '
+        [.[] | select(((.metadata.annotations["cluster-run.t-head.cn/invocation-id"] // "") == "")
+          or (.metadata.annotations["cluster-run.t-head.cn/invocation-id"] == $inv))]' <<< "$pods") || return 0
+    fi
     if snapshot_current; then return 0; fi
   else
     pods=$(jq -ce '.items | arrays')
@@ -158,7 +179,7 @@ pod_snapshot() {
   fi
   if ! command -v python3 >/dev/null 2>&1; then
     timeout --signal=KILL "${budget}s" bash -euo pipefail -c \
-      "$(declare -f pod_snapshot_jq)"$'\npod_snapshot_jq "$@"' report-job.sh "$mode" "$budget" "$namespace" "$stamp"
+      "$(declare -f pod_snapshot_jq)"$'\npod_snapshot_jq "$@"' report-job.sh "$mode" "$budget" "$namespace" "$stamp" "$invocation_id"
     return
   fi
   timeout --signal=KILL "${budget}s" python3 -I -B -c '
@@ -171,7 +192,7 @@ import subprocess
 import sys
 import time
 
-mode, budget, log_dir, job, stamp, namespace = sys.argv[1:]
+mode, budget, log_dir, job, stamp, invocation_id, namespace = sys.argv[1:]
 deadline = time.monotonic() + float(budget)
 stamp = stamp.encode() if stamp else None
 status_file = "pod-status.json"
@@ -257,13 +278,20 @@ def write_json(dfd, name, data):
 def is_current(dfd):
     try:
         def regular(name):
-            return stat.S_ISREG(os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mode)
+            try:
+                return stat.S_ISREG(os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mode)
+            except FileNotFoundError:
+                return False
 
-        if not regular(status_file):
-            return False
         if stamp is None:
-            return True
+            return regular(status_file)
         if not regular(stamp_file):
+            return False
+        has_worker = regular(status_file) or any(
+            name.startswith("pod-status-worker-") and name.endswith(".json") and regular(name)
+            for name in os.listdir(dfd)
+        )
+        if not has_worker:
             return False
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         with os.fdopen(os.open(stamp_file, flags, dir_fd=dfd), "rb") as f:
@@ -365,6 +393,15 @@ def snapshot():
             # same directory descriptor, not by reopening the log path.
             if pods is None or is_current(dfd):
                 return
+            if invocation_id:
+                pods = [
+                    pod for pod in pods
+                    if not (
+                        isinstance(pod, dict)
+                        and ((pod.get("metadata") or {}).get("annotations") or {}).get("cluster-run.t-head.cn/invocation-id")
+                        and ((pod.get("metadata") or {}).get("annotations") or {}).get("cluster-run.t-head.cn/invocation-id") != invocation_id
+                    )
+                ]
         else:
             pods = json.load(sys.stdin)["items"]
         clear(dfd)
@@ -378,7 +415,7 @@ def snapshot():
 
 
 snapshot()
-' "$mode" "$budget" "$INPUT_LOG_DIR" "$JOB_NAME" "$stamp" "$namespace"
+' "$mode" "$budget" "$INPUT_LOG_DIR" "$JOB_NAME" "$stamp" "$invocation_id" "$namespace"
 }
 
 case "${1:-}" in
