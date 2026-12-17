@@ -20,11 +20,11 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/push_tmp_wheel.py"
 WORKFLOW = ROOT.parents[1] / ".github/workflows/push-tmp-wheel.yml"
 WHEEL_NAME = "demo_package-1.2.3-py3-none-any.whl"
-BATCH_URL = "https://download.t-head.cn/artifactory/pypi_tmp/2026-11-02-1211/"
+BATCH_URL = "https://download.t-head.cn/artifactory/github_generic/nightly/ci-owner/ci-repo/2026-11-02-1211/"
 SOURCE_REPO = "source-owner/build-source"
 SOURCE_COMMIT = "abcdef0123456789" * 2 + "abcdef01"
 LOG_URL = "https://github.com/ci-owner/ci-repo/actions/runs/123456"
-STORAGE_URL = "https://download.t-head.cn/artifactory/api/storage/pypi_tmp/2026-11-02-1211/"
+STORAGE_URL = "https://download.t-head.cn/artifactory/api/storage/github_generic/nightly/ci-owner/ci-repo/2026-11-02-1211/"
 
 
 @pytest.fixture
@@ -69,7 +69,8 @@ def run_publish(publisher, workspace, monkeypatch):
     monkeypatch.setenv("GITHUB_LOG_URL", LOG_URL)
     monkeypatch.setenv("GITHUB_RUN_ID", "123456")
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
-    for key in ("EXTRA_INFO", "GITHUB_SERVER_URL", "GITHUB_REPOSITORY"):
+    monkeypatch.setenv("GITHUB_REPOSITORY", "ci-owner/ci-repo")
+    for key in ("EXTRA_INFO", "GITHUB_SERVER_URL"):
         monkeypatch.delenv(key, raising=False)
     transport = Mock(side_effect=lambda args, **kwargs: subprocess.CompletedProcess(
         [], 0, "204" if args[args.index("--upload-file") + 1] == os.devnull else "\n201", "",
@@ -104,6 +105,34 @@ def test_upload_is_exact_and_https_only(make_wheel, run_publish, workspace):
     assert args[-2:] == ["--", BATCH_URL + WHEEL_NAME]
     assert path.read_bytes() == before
     assert (workspace / "outputs").read_text() == f"upload_url={BATCH_URL}\n"
+
+
+@pytest.mark.parametrize("repository", ["other-owner/other-repo", "owner-name/repo_1.test"])
+def test_upload_path_uses_trigger_repository_not_source(repository, make_wheel, run_publish, workspace):
+    make_wheel()
+    code, transport = run_publish(GITHUB_REPOSITORY=repository)
+    assert code == 0
+    batch_url = BATCH_URL.replace("ci-owner/ci-repo", repository)
+    storage_url = STORAGE_URL.replace("ci-owner/ci-repo", repository)
+    assert transport.call_args_list[0].args[0][-1] == batch_url + WHEEL_NAME
+    property_url = transport.call_args_list[1].args[0][-1]
+    assert property_url.startswith(storage_url + WHEEL_NAME + "?properties=")
+    assert f"repo={quote(SOURCE_REPO, safe='')};" in property_url
+    assert (workspace / "outputs").read_text() == f"upload_url={batch_url}\n"
+
+
+@pytest.mark.parametrize("repository", [None, "", "owner", "owner/..", "owner/repo/extra", "owner/repo?query", "owner/repo#fragment"])
+def test_invalid_trigger_repository_fails_before_upload(repository, make_wheel, run_publish, monkeypatch, workspace, capsys):
+    make_wheel()
+    if repository is None:
+        monkeypatch.delenv("GITHUB_REPOSITORY")
+    else:
+        monkeypatch.setenv("GITHUB_REPOSITORY", repository)
+    code, transport = run_publish()
+    assert code == 1
+    transport.assert_not_called()
+    assert not (workspace / "outputs").exists()
+    assert "GITHUB_REPOSITORY must be in owner/repo format" in capsys.readouterr().err
 
 
 def test_all_nested_wheels_share_one_timestamp_across_minutes(make_wheel, run_publish, publisher, workspace):
@@ -470,13 +499,15 @@ def test_empty_source_properties_are_omitted(repo, commit, branch, tag, make_whe
     expected_query = "properties=" + ";".join(
         f"{key}={quote(value, safe='')}" for key, value in expected_properties.items()
     )
+    batch_url = BATCH_URL.replace("ci-owner/ci-repo", "trigger-owner/trigger-repo")
+    storage_url = STORAGE_URL.replace("ci-owner/ci-repo", "trigger-owner/trigger-repo")
     for call, filename in zip(transport.call_args_list[1::2], ("a.whl", "b.whl")):
         url = call.args[0][-1]
-        assert url == STORAGE_URL + filename + "?" + expected_query + "&recursive=0"
+        assert url == storage_url + filename + "?" + expected_query + "&recursive=0"
         pairs = url.split("?properties=", 1)[1].removesuffix("&recursive=0").split(";")
         assert all(pair.split("=", 1)[1] for pair in pairs)
         assert {key: unquote(value) for key, value in (pair.split("=", 1) for pair in pairs)} == expected_properties
-    assert (workspace / "outputs").read_text() == f"upload_url={BATCH_URL}\n"
+    assert (workspace / "outputs").read_text() == f"upload_url={batch_url}\n"
 
 
 @pytest.mark.parametrize("log_url", [None, "", " \n\t"])
@@ -718,7 +749,7 @@ def test_readme_documents_interface_and_local_links():
         assert f"]({relative})" in text
         assert (ROOT / relative).is_file()
     assert "UTC+8 (Asia/Shanghai)" in text and "2026-11-02-1211" in text
-    assert "https://download.t-head.cn/artifactory/pypi_tmp/{timestamp}/{filename}" in text
+    assert "https://download.t-head.cn/artifactory/github_generic/nightly/{trigger_repository}/{timestamp}/{filename}" in text
     assert "No wheel validation" in text
     assert "| `package_name` |" not in text and "| `wheel_name` |" not in text
     assert "| `template_repository` | No | `t-head/ci-infra` |" in text

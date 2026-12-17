@@ -3,8 +3,10 @@
 Download and extract the specified artifact from the current GitHub Actions run, recursively find all files ending in `.whl`, and upload them unchanged to:
 
 ```text
-https://download.t-head.cn/artifactory/pypi_tmp/{timestamp}/{filename}
+https://download.t-head.cn/artifactory/github_generic/nightly/{trigger_repository}/{timestamp}/{filename}
 ```
+
+`trigger_repository` is the caller repository in `owner/repo` format, taken from the runner's native `GITHUB_REPOSITORY`. It is not the build source `repo` input or the template repository. Missing or malformed triggering repository context fails before uploading.
 
 The timestamp is generated once before the first upload, using UTC+8 (Asia/Shanghai) in `YYYY-MM-DD-HHmm` format, for example `2026-11-02-1211`. Every file in the batch uses that same directory, even if uploading spans multiple minutes. Original filenames are preserved; artifact subdirectories are not included in the destination path.
 
@@ -81,8 +83,8 @@ artifact contents:
 uploads both `.whl` files to the same directory and ignores `notes.txt`:
 
 ```text
-https://download.t-head.cn/artifactory/pypi_tmp/2026-11-02-1211/demo_package-1.2.3.dev1-py3-none-any.whl
-https://download.t-head.cn/artifactory/pypi_tmp/2026-11-02-1211/other_package-2.0-py3-none-any.whl
+https://download.t-head.cn/artifactory/github_generic/nightly/ci-owner/ci-repo/2026-11-02-1211/demo_package-1.2.3.dev1-py3-none-any.whl
+https://download.t-head.cn/artifactory/github_generic/nightly/ci-owner/ci-repo/2026-11-02-1211/other_package-2.0-py3-none-any.whl
 ```
 
 The calling job must use `needs` to wait for the job that saves the artifact. The example combines `run_id` and `run_attempt` in the artifact name, then passes the actual name through the build job output to avoid using a new `run_attempt` to find an old artifact when rerunning only the publish job.
@@ -103,7 +105,7 @@ The example explicitly maps credentials through `jobs.publish.secrets` and passe
 | --- | --- |
 | `upload_url` | Batch directory URL with a trailing slash, emitted only after all files upload and all property updates succeed, available through `${{ needs.publish.outputs.upload_url }}`; `publish` is the ID of the job calling the template. |
 
-For example, `upload_url` is `https://download.t-head.cn/artifactory/pypi_tmp/2026-11-02-1211/`. It is now a directory URL, not a single wheel URL. Individual file URLs are logged after each successful upload.
+For example, `upload_url` is `https://download.t-head.cn/artifactory/github_generic/nightly/ci-owner/ci-repo/2026-11-02-1211/`. It is now a directory URL, not a single wheel URL. Individual file URLs are logged after each successful upload.
 
 Filenames are percent-encoded in URLs; for example, `+` becomes `%2B`. No package or version directory is added, and uploaded file contents remain unchanged.
 
@@ -124,7 +126,7 @@ For compatibility with older workflow wrappers, when `GITHUB_LOG_URL` is missing
 For each wheel, an empty-body PUT sets the properties using:
 
 ```text
-https://download.t-head.cn/artifactory/api/storage/pypi_tmp/{timestamp}/{filename}?properties=repo=...;commit=...;branch=...;tag=...;log_url=...;run_id=...;run_attempt=...&recursive=0
+https://download.t-head.cn/artifactory/api/storage/github_generic/nightly/{trigger_repository}/{timestamp}/{filename}?properties=repo=...;commit=...;branch=...;tag=...;log_url=...;run_id=...;run_attempt=...&recursive=0
 ```
 
 The property request must return `204 No Content`. Empty source values are skipped before joining the property pairs, so no empty pairs or extra separators are added. Values are escaped for Artifactory (backslashes, commas, pipes, and equals signs) and percent-encoded. `extra_info` is not included in the request. For example, with empty `branch` and `tag`, the query is `properties=repo=owner%2Frepo;commit={sha};log_url={encoded_url};run_id={id};run_attempt={attempt}&recursive=0`. If all four source inputs are empty, only `log_url`, `run_id`, and `run_attempt` are sent. Skipping a property does not delete any existing server value.
