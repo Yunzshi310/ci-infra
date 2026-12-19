@@ -847,6 +847,7 @@ class LifecycleTests(unittest.TestCase):
         record = json.loads((self.root / "tasks" / (self.env["JOB_NAME"] + ".json")).read_text())
         self.assertEqual(record["status"], "timeout")
         self.assertEqual(record["nnodes"], 2)
+        self.assertEqual(record["board_type"], "ZW-M890P")
         self.assertFalse(any(call["args"][0] in ("create", "delete") for call in self.calls("kubectl")))
 
     def test_record_carries_workflow_and_matrix_identity(self):
@@ -857,6 +858,19 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(record["github_job"], "lifecycle-test")
         self.assertEqual(record["workflow"], "Fixture Workflow")
         self.assertEqual(record["job_matrix"], "OAM-810E")
+
+    def test_record_carries_the_requested_board_type(self):
+        for selector, expected in (("board-type=ZW-M890P,nic-type=cx8", "ZW-M890P"),
+                                   ("board-type=OAM-810E", "OAM-810E"),
+                                   ("board-type=ZW-810E", "OAM-810E"),
+                                   ("nic-type=cx8", ""),
+                                   ("", "")):
+            with self.subTest(selector=selector):
+                self.configure([pod(0, scheduled=EPOCH)])
+                rc, _, text = self.run_script("submit.sh", INPUT_NODE_SELECTOR=selector)
+                self.assertEqual(rc, 0, text)
+                record = json.loads((self.root / "tasks" / (self.env["JOB_NAME"] + ".json")).read_text())
+                self.assertEqual(record["board_type"], expected)
 
     def test_record_identity_json_encodes_control_characters(self):
         self.configure([pod(0, scheduled=EPOCH)])

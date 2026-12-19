@@ -366,6 +366,10 @@ fi
 NODE_SELECTOR_YAML=""
 NODE_QUERY_SELECTOR=""
 BOARD_TYPE=""
+# Board as the Pods actually request it, for the dashboard task record. Empty
+# when node_selector pins no board: placement is then unrestricted, so the
+# record must not claim the board used for resource defaults.
+RECORD_BOARD_TYPE=""
 if [ -n "$NODE_SELECTOR" ]; then
   _ns_items=""
   IFS=',' read -ra _ns_pairs <<< "$NODE_SELECTOR"
@@ -403,6 +407,7 @@ if [ -n "$NODE_SELECTOR" ]; then
     if [ "$_key" = "board-type" ]; then
       BOARD_TYPE="$_val"
       [ "$_val" = "ZW-810E" ] && _val="OAM-810E"
+      RECORD_BOARD_TYPE="$_val"
     fi
     if [ "$_key" = "icn-rack" ] && [ -n "$RACK_POLICY" ]; then
       log_error "node_selector cannot set icn-rack when rack_policy is used"
@@ -990,13 +995,14 @@ write_task_record() {
     --argjson job_matrix "$JOB_MATRIX_JSON" \
     --arg pod_name "${JOB_NAME}-worker-0" \
     --arg namespace "$NAMESPACE" \
+    --arg board_type "$RECORD_BOARD_TYPE" \
     --argjson ppu_per_node "$NPROC" \
     --argjson nnodes "$NNODES" \
     --argjson ppu_total "$(( NNODES * NPROC ))" \
     --arg start_time "$(date +%Y-%m-%dT%H:%M:%S%z)" \
     '{run_id: $run_id, run_attempt: $run_attempt, repo: $repo, job_name: $job_name,
       github_job: $github_job, workflow: $workflow, job_matrix: $job_matrix,
-      pod_name: $pod_name, namespace: $namespace,
+      pod_name: $pod_name, namespace: $namespace, board_type: $board_type,
       ppu_per_node: $ppu_per_node, nnodes: $nnodes, ppu_total: $ppu_total,
       start_time: $start_time, status: "pending"}' > "$tmp" \
     && mv -f "$tmp" "$TASK_FILE"; then

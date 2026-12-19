@@ -190,13 +190,15 @@ jobs:
             nodes: 0
             devices: 1
             board_type: ZW-M890P
-          - label: eight 890P cards
+          # Gang and multi-device coverage does not need whole nodes; on the
+          # shared C pool whole-node requests are the most likely to starve.
+          - label: two 890P cards
             nodes: 0
-            devices: 8
+            devices: 2
             board_type: ZW-M890P
           - label: two 890P workers
             nodes: 2
-            devices: 8
+            devices: 1
             board_type: ZW-M890P
           - label: two 890P workers in one automatic ICN rack
             nodes: 2
@@ -225,9 +227,9 @@ jobs:
             nodes: 0
             devices: 1
             board_type: ZW-810E
-          - label: eight 810E cards
+          - label: two 810E cards
             nodes: 0
-            devices: 8
+            devices: 2
             board_type: OAM-810E
           - label: two 810E workers in one automatic segment
             nodes: 2
@@ -241,7 +243,7 @@ jobs:
             board_type: ZW-810E
             segment_policy: same
             segment_command: segment
-    runs-on: k8s-runner-group-cpu-thead
+    runs-on: sail-cluster-c-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
     steps:
@@ -343,7 +345,7 @@ jobs:
             expected_status: timeout
             expected_outcome: failure
             minutes: 3
-    runs-on: k8s-runner-group-cpu-thead
+    runs-on: sail-cluster-c-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
     steps:
@@ -427,7 +429,10 @@ jobs:
     name: Verify SSH installation on ${{ matrix.os }}
     needs: checks
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # The Aliyun RPM path downloads ~43MB of repository metadata plus packages on
+    # GitHub-hosted runners; at the observed ~62kB/s that alone takes ~12 minutes,
+    # so a 15-minute online budget fails before the offline re-run can start.
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -458,7 +463,7 @@ jobs:
           mkdir -p "$cache"
           docker pull "$RPM_IMAGE"
           image="$(docker image inspect --format '{{.Id}}' "$RPM_IMAGE")"
-          deadline="$(( $(date +%s) + 900 ))"
+          deadline="$(( $(date +%s) + 1800 ))"
           smoke='set -euo pipefail
           /bin/bash /action/install-ssh.sh
           mkdir -p /run/sshd /run/cluster
@@ -537,7 +542,7 @@ jobs:
             expected_status: timeout
             expected_outcome: failure
             minutes: 3
-    runs-on: k8s-runner-group-cpu-thead
+    runs-on: sail-cluster-c-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
     steps:
@@ -675,7 +680,7 @@ jobs:
           - board_type: OAM-810E
             expected_cores: 11
             expected_gib: 100
-    runs-on: k8s-runner-group-cpu-thead
+    runs-on: sail-cluster-c-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
     steps:
@@ -723,7 +728,7 @@ jobs:
     name: Reject an unavailable 8-node 810E allocation
     needs: checks
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: k8s-runner-group-cpu-thead
+    runs-on: sail-cluster-c-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
     steps:
@@ -760,7 +765,7 @@ jobs:
     name: Reject unavailable rack-count candidates
     needs: checks
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: k8s-runner-group-cpu-thead
+    runs-on: sail-cluster-c-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
     steps:
@@ -806,7 +811,7 @@ jobs:
     name: Reject segment policy on non-810E boards
     needs: checks
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: k8s-runner-group-cpu-thead
+    runs-on: sail-cluster-c-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
     steps:
@@ -880,8 +885,8 @@ jobs:
             devices: 1
           - label: two workers
             nodes: 2
-            devices: 8
-    runs-on: k8s-runner-group-cpu-thead
+            devices: 1
+    runs-on: sail-cluster-c-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
     steps:
@@ -931,7 +936,7 @@ jobs:
             tail: exit 7
             expected_status: failed
             expected_outcome: failure
-    runs-on: k8s-runner-group-cpu-thead
+    runs-on: sail-cluster-c-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
     steps:
@@ -1072,7 +1077,7 @@ jobs:
     name: Verify storage mount policy on a real card
     needs: checks
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: k8s-runner-group-cpu-thead
+    runs-on: sail-cluster-c-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
     steps:
@@ -1106,8 +1111,8 @@ jobs:
               exit 1
             fi
             grep -q 'Read-only file system' /tmp/ro-probe-err
-            test -d /mnt/wl_nas/devops/github
-            if touch /mnt/wl_nas/devops/github/.ci-policy-probe 2>/tmp/ro-probe-err; then
+            test -d /mnt/wl_nas/devops/ppu-dashboard
+            if touch /mnt/wl_nas/devops/ppu-dashboard/.ci-policy-probe 2>/tmp/ro-probe-err; then
               echo "undeclared shared directory unexpectedly writable"
               exit 1
             fi
@@ -1144,7 +1149,7 @@ jobs:
     name: Verify pre-deletion capture when the report step never ran
     needs: checks
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: k8s-runner-group-cpu-thead
+    runs-on: sail-cluster-c-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
     env:

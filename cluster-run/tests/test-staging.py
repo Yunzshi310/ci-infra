@@ -656,7 +656,7 @@ class StagingTests(unittest.TestCase):
     def test_ci_master_matrix_and_trusted_runner_gate(self):
         job = self.master_job()
         self.assertEqual(job["needs"], ["checks", "ssh-cache-check"])
-        self.assertEqual(job["runs-on"], "k8s-runner-group-cpu-thead")
+        self.assertEqual(job["runs-on"], "sail-cluster-c-thead")
         self.assertEqual(job["if"], "github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository")
         self.assertIs(job["strategy"]["fail-fast"], False)
         entries = {entry["label"]: entry for entry in job["strategy"]["matrix"]["include"]}
@@ -1901,7 +1901,7 @@ class StagingTests(unittest.TestCase):
     def snapshot_capture_job(self):
         job = self.workflow["jobs"]["snapshot-capture-check"]
         self.assertEqual(job["needs"], "checks")
-        self.assertEqual(job["runs-on"], "k8s-runner-group-cpu-thead")
+        self.assertEqual(job["runs-on"], "sail-cluster-c-thead")
         self.assertEqual(job["if"], "github.event_name == 'push' || "
                                    "github.event.pull_request.head.repo.full_name == github.repository")
         return {step["name"]: step for step in job["steps"]}
