@@ -1,0 +1,27 @@
+name: 'Archive Logs'
+description: >-
+  Best-effort archival of a runner-local log directory into persistent private
+  storage. Always exits 0: an unset results root, a missing log directory, an
+  invalid path or any I/O failure only emits a path-free warning, so the job
+  result never depends on storage availability.
+inputs:
+  log_dir:
+    description: 'Absolute runner-local directory to archive (outside GITHUB_WORKSPACE).'
+    required: true
+  subpath:
+    description: 'Relative subpath under PPU_CI_PRIVATE_RESULTS_ROOT; run id and attempt are appended.'
+    required: true
+outputs:
+  destination:
+    description: 'Full archived directory. Same-job use only: masked values are dropped from job-level outputs.'
+    value: ${{ steps.archive.outputs.destination }}
+runs:
+  using: 'composite'
+  steps:
+    - name: Archive logs
+      id: archive
+      shell: bash
+      env:
+        INPUT_LOG_DIR: ${{ inputs.log_dir }}
+        INPUT_SUBPATH: ${{ inputs.subpath }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/archive-logs.sh"

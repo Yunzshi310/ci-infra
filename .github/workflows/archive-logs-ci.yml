@@ -1,0 +1,127 @@
+name: Archive Logs Checks
+
+on:
+  pull_request:
+    paths:
+      - 'archive-logs/**'
+      - '.github/workflows/archive-logs-ci.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'archive-logs/**'
+      - '.github/workflows/archive-logs-ci.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: archive-logs-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  WORKER_IMAGE: ${{ vars.PPU_TEST_IMAGE }}
+  TEST_NAMESPACE: ppu-sched
+
+jobs:
+  unit:
+    name: Check archive-logs sources
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Parse shell script
+        run: bash -n archive-logs/scripts/archive-logs.sh
+
+      - name: Exercise archival behavior
+        run: python3 archive-logs/tests/test-archive-logs.py
+
+  produce:
+    name: Produce private logs on a real card and archive them
+    needs: unit
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: sail-cluster-c-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    env:
+      PPU_CI_PRIVATE_RESULTS_ROOT: /wl_nas/devops/archive-logs-ci
+    steps:
+      - name: Fetch this revision
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run a real workload with private log_dir
+        id: run
+        uses: $/cluster-run
+        with:
+          image: ${{ env.WORKER_IMAGE }}
+          namespace: ${{ env.TEST_NAMESPACE }}
+          nnodes: 0
+          nproc_per_node: 1
+          node_selector: board-type=ZW-M890P
+          timeout_minutes: 10
+          log_dir: ${{ runner.temp }}/cluster-run-logs
+          command: |
+            set -euo pipefail
+            printf 'archive-e2e-marker\n'
+            ppu-smi
+
+      - name: Archive private logs
+        if: always()
+        uses: $/archive-logs
+        with:
+          log_dir: ${{ runner.temp }}/cluster-run-logs
+          subpath: e2e
+
+  verify:
+    # A separate job means a separate runner pod: the producing runner is gone,
+    # so this proves the logs outlive it instead of just being copied locally.
+    name: Verify archived logs after the producing runner is gone
+    needs: produce
+    # Always run, so the evidence is cleaned up even when the producer failed.
+    if: always() && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: sail-cluster-c-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    steps:
+      - name: Assert archived content and permissions
+        shell: bash
+        env:
+          ARCHIVE_ROOT: /wl_nas/devops/archive-logs-ci/e2e/${{ github.run_id }}-${{ github.run_attempt }}
+          PRODUCE_RESULT: ${{ needs.produce.result }}
+        run: |
+          set -euo pipefail
+          if [ ! -d "$ARCHIVE_ROOT" ]; then
+            if [ "$PRODUCE_RESULT" = success ]; then
+              echo "::error::archive directory is missing after a successful produce"
+              exit 1
+            fi
+            echo "produce failed and no archive exists; nothing to assert"
+            exit 0
+          fi
+          # The archive is namespaced by runner name; job outputs would be dropped
+          # by GitHub because they contain masked values, so locate it on disk.
+          root="$(find "$ARCHIVE_ROOT" -mindepth 1 -maxdepth 1 -type d -print -quit)"
+          test -n "$root"
+          test -d "$root/_setup"
+          monitor="$(find "$root" -name monitor.log -type f -print -quit)"
+          test -n "$monitor"
+          grep -q archive-e2e-marker "$monitor"
+          test -s "${monitor%/monitor.log}/pod-status.json"
+          dir_mode="$(stat -c %a "$root")"
+          [ "${dir_mode: -3}" = 700 ]
+          file_mode="$(stat -c %a "$monitor")"
+          [ "${file_mode: -3}" = 600 ]
+          echo "assert: archive survived the producing runner"
+
+      - name: Remove e2e evidence
+        if: always()
+        shell: bash
+        env:
+          ARCHIVE_ROOT: /wl_nas/devops/archive-logs-ci/e2e/${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          rm -rf -- "$ARCHIVE_ROOT"
+          rmdir -- "/wl_nas/devops/archive-logs-ci/e2e" 2>/dev/null || true
