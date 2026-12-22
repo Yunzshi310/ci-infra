@@ -136,6 +136,7 @@ IMAGE="${INPUT_IMAGE:-}"
 NAMESPACE="${INPUT_NAMESPACE:-default}"
 TIMEOUT_MINUTES="${INPUT_TIMEOUT_MINUTES:-60}"
 EXECUTION_TIMEOUT_MINUTES="${INPUT_EXECUTION_TIMEOUT_MINUTES:-}"
+STARTUP_TIMEOUT_MINUTES="${INPUT_STARTUP_TIMEOUT_MINUTES:-}"
 HOST_VOLUMES="${INPUT_HOST_VOLUMES:-}"
 EXTRA_ENV="${INPUT_EXTRA_ENV:-}"
 MASTER_PORT="${INPUT_MASTER_PORT:-29500}"
@@ -206,6 +207,18 @@ if [ -n "$EXECUTION_TIMEOUT_MINUTES" ]; then
   fi
   EXEC_TIMEOUT=$(( EXECUTION_TIMEOUT_MINUTES * 60 ))
 fi
+STARTUP_TIMEOUT=0
+if [ -n "$STARTUP_TIMEOUT_MINUTES" ]; then
+  if ! [[ "$STARTUP_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]]; then
+    log_error "startup_timeout_minutes must be a positive integer when set"
+    exit 1
+  fi
+  if [ -z "$EXECUTION_TIMEOUT_MINUTES" ]; then
+    log_error "startup_timeout_minutes requires execution_timeout_minutes"
+    exit 1
+  fi
+  STARTUP_TIMEOUT=$(( STARTUP_TIMEOUT_MINUTES * 60 ))
+fi
 TIMEOUT=$(( TIMEOUT_MINUTES * 60 ))
 
 if [ -z "$IMAGE" ]; then
@@ -253,10 +266,13 @@ fi
 set_output "job_name" "$JOB_NAME"
 START_TIME=$(date +%s)
 DEADLINE=$(( START_TIME + TIMEOUT ))
-POD_DEADLINE=$(( DEADLINE + EXEC_TIMEOUT ))
+POD_DEADLINE=$(( DEADLINE + STARTUP_TIMEOUT + EXEC_TIMEOUT ))
 set_output "start_time" "$START_TIME"
 set_output "deadline" "$DEADLINE"
-[ -z "$EXECUTION_TIMEOUT_MINUTES" ] || set_output "pod_deadline" "$POD_DEADLINE"
+if [ -n "$EXECUTION_TIMEOUT_MINUTES" ]; then
+  set_output "pod_deadline" "$POD_DEADLINE"
+  set_output "exec_timeout_seconds" "$EXEC_TIMEOUT"
+fi
 
 kube_request() {
   local remaining=$(( DEADLINE - $(date +%s) ))
@@ -1519,9 +1535,14 @@ while true; do
     fi
     if [ -n "$EXECUTION_TIMEOUT_MINUTES" ]; then
       [ "$SCHEDULED_EPOCH" -ge "$START_TIME" ] || SCHEDULED_EPOCH=$START_TIME
-      EXEC_DEADLINE=$(( SCHEDULED_EPOCH + EXEC_TIMEOUT ))
-      set_output "deadline" "$EXEC_DEADLINE"
-      log_info "Execution budget: ${EXECUTION_TIMEOUT_MINUTES}min (${EXEC_TIMEOUT}s) from scheduled_epoch=${SCHEDULED_EPOCH} (deadline=${EXEC_DEADLINE})"
+      if [ -n "$STARTUP_TIMEOUT_MINUTES" ]; then
+        INITIAL_MONITOR_DEADLINE=$(( SCHEDULED_EPOCH + STARTUP_TIMEOUT ))
+        log_info "Startup budget: ${STARTUP_TIMEOUT_MINUTES}min (${STARTUP_TIMEOUT}s) from scheduled_epoch=${SCHEDULED_EPOCH} (startup_deadline=${INITIAL_MONITOR_DEADLINE}); execution budget: ${EXECUTION_TIMEOUT_MINUTES}min (${EXEC_TIMEOUT}s) after container start"
+      else
+        INITIAL_MONITOR_DEADLINE=$(( SCHEDULED_EPOCH + EXEC_TIMEOUT ))
+        log_info "Execution budget: ${EXECUTION_TIMEOUT_MINUTES}min (${EXEC_TIMEOUT}s) from scheduled_epoch=${SCHEDULED_EPOCH} (deadline=${INITIAL_MONITOR_DEADLINE}, pod_deadline=${POD_DEADLINE})"
+      fi
+      set_output "deadline" "$INITIAL_MONITOR_DEADLINE"
     fi
     FINAL_STATUS="scheduled"
     set_output "job_status" "$FINAL_STATUS"

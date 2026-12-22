@@ -15,7 +15,7 @@ All PPU resources are requested by the worker pods it creates.
 - Automatic source staging: `$GITHUB_WORKSPACE` (plus optional artifacts) is packed and
   extracted inside the worker pod.
 - Default CPU/memory limits derived from board type and card count.
-- Scheduling progress and worker output appear in distinct steps: placement must finish before the log step begins, which shows startup state and follows the full worker-0 log. One deadline covers both stages; resources are still removed after errors or cancellation.
+- Scheduling progress and worker output appear in distinct steps: placement must finish before the log step begins, which shows startup state and follows the full worker-0 log. By default, one deadline covers both steps; resources are still removed after errors or cancellation.
 - One-line `PPU usage` notice on the run page plus a collapsed usage summary in the job log, covering queue time and occupied/execution PPU card-hours; the GitHub Job Summary is left untouched.
 - One `PPU queue` annotation emitted after the job ends, listing each pod's queue time (creation until scheduling). It is a warning with the latest scheduling failure reason when any pod queued for five minutes or more or never scheduled, and a notice otherwise. Apart from these two and errors, the action creates no run annotations.
 - Failed worker logs are printed in per-pod groups before resources are removed; a bounded log-read error never replaces the workload result.
@@ -112,8 +112,9 @@ that name. Existing destinations are kept as-is, while missing paths are warning
 | `nnodes` | no | `0` | Single-pod mode at `0`; otherwise the number of gang-scheduled pods |
 | `nproc_per_node` | no | `1` | PPU cards requested per pod (`alibabacloud.com/ppu`) |
 | `namespace` | no | `default` | Kubernetes namespace |
-| `timeout_minutes` | no | `60` | Combined scheduling and execution limit; when `execution_timeout_minutes` is set, bounds Pending scheduling time |
-| `execution_timeout_minutes` | no | | Optional post-scheduling execution limit after all Pods reach `PodScheduled` |
+| `timeout_minutes` | no | `60` | Combined scheduling, startup and execution limit; when `execution_timeout_minutes` is set, bounds scheduling time only |
+| `execution_timeout_minutes` | no | | Execution budget measured from the latest worker container start (`startedAt`) |
+| `startup_timeout_minutes` | no | | Separate budget for image pull and container startup after all pods reach `PodScheduled`; requires `execution_timeout_minutes` |
 | `host_volumes` | no | | `/host/a:/ctr/a[:ro\|:rw],...`; explicit extra mounts, see storage policy below |
 | `extra_env` | no | | `KEY1=VAL1,KEY2=VAL2` |
 | `master_port` | no | `29500` | Rendezvous port |
@@ -128,6 +129,15 @@ that name. Existing destinations are kept as-is, while missing paths are warning
 | `job_suffix` | no | | Readable segment of resource names; a unique hash is always appended |
 | `dmesg_policy` | no | `never` | No logs with `never`; either `on_failure` or `always` enables collection, printing and NAS storage |
 | `log_dir` | no | | Runner-local absolute directory outside `GITHUB_WORKSPACE`; when set, detailed step logs go to private files instead of the workflow console |
+
+With `execution_timeout_minutes` set, all worker containers must start within
+`startup_timeout_minutes` of scheduling. If no startup budget is specified,
+this startup window defaults to `execution_timeout_minutes`. The overall pod
+deadline is the sum of `timeout_minutes`, `execution_timeout_minutes`, and any
+explicit `startup_timeout_minutes`. With no explicit startup budget, execution
+can use time left over from scheduling but cannot extend past that overall
+deadline. Set a startup budget to give workers the full execution time even
+after late scheduling and a cold image pull.
 
 Changing `cleanup_policy` cannot keep pods or other job resources, which are removed
 for all terminal states. The current implementation treats `on_failure` exactly like

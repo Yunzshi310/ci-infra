@@ -69,11 +69,15 @@ def fake_command(tool, args):
     with (root / "calls.jsonl").open("a") as calls:
         calls.write(json.dumps({"tool": tool, "args": args, "pid": os.getpid()}) + "\n")
 
-    def clock(advance=0):
+    def clock(advance=0, skip_polls=False):
         with (root / "clock").open("r+") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX)
-            now = int(handle.read()) + advance
+            before = int(handle.read())
+            now = before + advance
             if advance:
+                if skip_polls:
+                    # Long-budget tests keep the boundary polls but skip uneventful intervals.
+                    now = max(now, fixture.get("poll_jumps", {}).get(str(before), now))
                 handle.seek(0)
                 handle.truncate()
                 handle.write(str(now))
@@ -104,7 +108,7 @@ def fake_command(tool, args):
             while not (root / "release-sleep").exists():
                 time.sleep(0.01)
         time.sleep(0.03)
-        clock(seconds)
+        clock(seconds, skip_polls=seconds == 30)
         return 0
 
     if tool == "timeout":
@@ -118,6 +122,7 @@ def fake_command(tool, args):
 
         signal.signal(signal.SIGTERM, forward)
         signal.signal(signal.SIGINT, forward)
+        block_follower = fixture.get("block_logs") and args[command + 1] == "logs" and "-f" in args
         try:
             limit = 1 if fixture.get("block_delete") and args[command + 1] == "delete" else 10
             returncode = child.wait(timeout=limit)
@@ -125,7 +130,9 @@ def fake_command(tool, args):
         except subprocess.TimeoutExpired:
             child.kill()
             child.wait()
-            clock(int(args[command - 1].removesuffix("s")))
+            # A stalled background follower must not jump the foreground monitor's clock.
+            if not block_follower:
+                clock(int(args[command - 1].removesuffix("s")))
             return 124
 
     if tool == "kubectl":
@@ -2306,6 +2313,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(outputs["job_status"], "scheduled")
         self.assertEqual(outputs["deadline"], str(EPOCH + 5400))
         self.assertNotIn("pod_deadline", outputs)
+        self.assertNotIn("exec_timeout_seconds", outputs)
         manifest = self.worker_manifest()
         env_map = {item["name"]: item["value"] for item in manifest["spec"]["containers"][0]["env"] if "value" in item}
         self.assertEqual(env_map["PPU_DEADLINE"], str(EPOCH + 5400))
@@ -2360,6 +2368,173 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(rc, 0, ok_text)
         self.assert_reported(ok_out, "succeeded", 2)
 
+    def test_execution_timeout_anchors_to_container_start_after_cold_pull(self):
+        scheduled = EPOCH + 60
+        started = EPOCH + 1560
+        completed = EPOCH + 3300
+        pending = pod(0, scheduled=scheduled)
+        self.configure([pod(0)], later=[(scheduled, [pending])])
+        rc, submitted, text = self.run_script(
+            "submit.sh", INPUT_TIMEOUT_MINUTES="90", INPUT_EXECUTION_TIMEOUT_MINUTES="30")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(submitted["job_status"], "scheduled")
+        self.assertEqual(submitted["deadline"], str(EPOCH + 1860))
+        self.assertEqual(submitted["pod_deadline"], str(EPOCH + 7200))
+        self.assertEqual(submitted["exec_timeout_seconds"], "1800")
+
+        for status in ("succeeded", "timeout"):
+            with self.subTest(status=status):
+                later = [(started, [pod(0, "Running", scheduled, started=started)])]
+                if status == "succeeded":
+                    later.append((completed, [pod(0, "Succeeded", scheduled, started=started,
+                                                 finished=completed)]))
+                expected_end = completed if status == "succeeded" else EPOCH + 3360
+                old_deadline = int(submitted["deadline"])
+                self.configure([pending], now=started - 30, later=later,
+                               poll_jumps={started: old_deadline, old_deadline: expected_end - 30})
+                rc, outputs, text = self.run_script(
+                    "monitor.sh", JOB_START_TIME=submitted["start_time"], JOB_DEADLINE=submitted["deadline"],
+                    JOB_POD_DEADLINE=submitted["pod_deadline"], JOB_EXEC_TIMEOUT_SECONDS=submitted["exec_timeout_seconds"])
+                self.assertEqual(rc, 0, text)
+                self.assert_reported(outputs, status, 1)
+                self.assertIn("ContainerCreating Pulling image", text)
+                self.assertEqual(text.count(f"started_epoch={started}); execution deadline={EPOCH + 3360}"), 1)
+                self.assertEqual(int((self.root / "clock").read_text()), expected_end)
+
+    def test_execution_timeout_after_late_scheduling_is_capped_at_pod_deadline(self):
+        scheduled = EPOCH + 150
+        started = EPOCH + 200
+        self.configure([pod(0)], later=[(scheduled, [pod(0, scheduled=scheduled)])])
+        rc, submitted, text = self.run_script(
+            "submit.sh", INPUT_TIMEOUT_MINUTES="3", INPUT_EXECUTION_TIMEOUT_MINUTES="1")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(submitted["job_status"], "scheduled")
+        self.assertEqual(submitted["deadline"], str(EPOCH + 210))
+        self.assertEqual(submitted["pod_deadline"], str(EPOCH + 240))
+
+        self.configure([pod(0, "Running", scheduled, started=started)], now=EPOCH + 210)
+        rc, outputs, text = self.run_script(
+            "monitor.sh", JOB_START_TIME=submitted["start_time"], JOB_DEADLINE=submitted["deadline"],
+            JOB_POD_DEADLINE=submitted["pod_deadline"], JOB_EXEC_TIMEOUT_SECONDS=submitted["exec_timeout_seconds"])
+        self.assertEqual(rc, 0, text)
+        self.assert_reported(outputs, "timeout", 1)
+        self.assertIn(f"started_epoch={started}); execution deadline={EPOCH + 240}", text)
+        self.assertEqual(int((self.root / "clock").read_text()), EPOCH + 240)
+
+    def test_startup_timeout_preserves_execution_budget_for_late_scheduled_gang(self):
+        scheduled = EPOCH + 3540
+        started = EPOCH + 5940
+        execution_deadline = EPOCH + 7740
+        pod_deadline = EPOCH + 8100
+        pending = [pod(i, scheduled=scheduled) for i in range(2)]
+        self.configure([pod(i) for i in range(2)], later=[(scheduled, pending)],
+                       poll_jumps={EPOCH + 3: scheduled})
+        rc, submitted, text = self.run_script(
+            "submit.sh", INPUT_LAUNCH_MODE="master", INPUT_NNODES="2", INPUT_TIMEOUT_MINUTES="60",
+            INPUT_STARTUP_TIMEOUT_MINUTES="45", INPUT_EXECUTION_TIMEOUT_MINUTES="30")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(submitted["job_status"], "scheduled")
+        startup_deadline = scheduled + 2700
+        self.assertEqual(submitted["deadline"], str(startup_deadline))
+        self.assertEqual(submitted["pod_deadline"], str(pod_deadline))
+        self.assertEqual(submitted["exec_timeout_seconds"], "1800")
+        for index in range(2):
+            spec = self.worker_manifest(index)["spec"]
+            # Submission can use a few seconds of the budget; kubelet allows 10s for shutdown.
+            self.assertGreaterEqual(spec["activeDeadlineSeconds"], 8100)
+            self.assertLessEqual(spec["activeDeadlineSeconds"], 8110)
+            env_map = {item["name"]: item.get("value") for item in spec["containers"][0]["env"]}
+            self.assertEqual(env_map["PPU_DEADLINE"], str(pod_deadline))
+        monitor_env = dict(INPUT_LAUNCH_MODE="master", INPUT_NNODES="2", JOB_STARTUP_TIMEOUT_SET="true",
+                           JOB_START_TIME=submitted["start_time"], JOB_DEADLINE=submitted["deadline"],
+                           JOB_POD_DEADLINE=submitted["pod_deadline"],
+                           JOB_EXEC_TIMEOUT_SECONDS=submitted["exec_timeout_seconds"])
+
+        master_started = started - 60
+        master = pod(0, "Running", scheduled, started=master_started)
+        worker = pod(1, "Running", scheduled, started=started)
+        finished = execution_deadline + 3
+        done = pod(0, "Succeeded", scheduled, started=master_started, finished=finished)
+        done["status"]["containerStatuses"][0]["state"]["terminated"]["message"] = json.dumps({
+            "source": "cluster-master-runtime", "outcome": "command", "deadline": pod_deadline,
+            "rank": 0, "command_finished_at": f"{execution_deadline - 1}.123456789", "exit_code": 0})
+        # A lightweight Pending snapshot may have no containerStatuses yet.
+        waiting = pod(1, scheduled=scheduled)
+        del waiting["status"]["containerStatuses"]
+        self.configure([master, waiting], now=started - 30,
+                       later=[(started, [master, worker]), (finished, [done, worker])],
+                       poll_jumps={started: startup_deadline, startup_deadline: execution_deadline - 30})
+        rc, outputs, text = self.run_script("monitor.sh", **monitor_env)
+        self.assertEqual(rc, 0, text)
+        self.assert_reported(outputs, "succeeded", 2)
+        self.assertIn(f"All 2 worker containers started (started_epoch={started}); execution deadline={execution_deadline}", text)
+        self.assertEqual(int((self.root / "clock").read_text()), finished)
+
+        # A worker stuck pulling the image gets only the startup window, not the pod cap
+        # or master shutdown grace. The log follower cannot move the monitor's clock.
+        for reason in ("ContainerCreating", "ImagePullBackOff"):
+            with self.subTest(reason=reason):
+                pending[1]["status"]["containerStatuses"][0]["state"]["waiting"]["reason"] = reason
+                self.configure([master, pending[1]], now=startup_deadline - 30, block_logs=True)
+                rc, outputs, text = self.run_script("monitor.sh", **monitor_env)
+                self.assertEqual(rc, 0, text)
+                self.assert_reported(outputs, "timeout", 2)
+                self.assertEqual(int((self.root / "clock").read_text()), startup_deadline)
+                self.assertIn("::error::Worker container startup/image pull timed out before all containers started (started=1/2)", text)
+                status, = [json.loads(line.removeprefix("Worker pod status: ")) for line in text.splitlines()
+                           if line.startswith("Worker pod status: ")]
+                self.assertEqual(status["phase"], "Pending")
+                self.assertEqual(status["containers"][0]["waiting_reason"], reason)
+
+    def test_only_explicit_startup_timeout_can_shorten_initial_deadline(self):
+        started = EPOCH + 15
+        for explicit, expected in (("true", EPOCH + 75), ("false", EPOCH + 120)):
+            with self.subTest(explicit=explicit):
+                self.configure([pod(0, "Running", EPOCH, started=started)], now=EPOCH + 60)
+                rc, outputs, text = self.run_script(
+                    "monitor.sh", JOB_DEADLINE=str(EPOCH + 120), JOB_POD_DEADLINE=str(EPOCH + 240),
+                    JOB_EXEC_TIMEOUT_SECONDS="60", JOB_STARTUP_TIMEOUT_SET=explicit)
+                self.assertEqual(rc, 0, text)
+                self.assert_reported(outputs, "timeout", 1)
+                self.assertIn(f"execution deadline={expected}", text)
+                self.assertEqual(int((self.root / "clock").read_text()), expected)
+
+    def test_startup_deadline_checks_terminated_start_timestamp_at_boundary(self):
+        for offset, status in ((59, "succeeded"), (60, "timeout"), (61, "timeout")):
+            with self.subTest(offset=offset):
+                self.configure([pod(0, "Succeeded", EPOCH, started=EPOCH + offset,
+                                    finished=EPOCH + offset)], now=EPOCH + 61)
+                rc, outputs, text = self.run_script(
+                    "monitor.sh", JOB_POD_DEADLINE=str(EPOCH + 180), JOB_EXEC_TIMEOUT_SECONDS="60")
+                self.assertEqual(rc, 0, text)
+                self.assert_reported(outputs, status, 1)
+                if status == "timeout":
+                    self.assertIn("startup/image pull timed out", text)
+                else:
+                    self.assertIn(f"execution deadline={EPOCH + 119}", text)
+
+    def test_submit_rejects_invalid_startup_timeout_before_cluster_calls(self):
+        self.configure([])
+        for startup, execution, message in (
+                ("45", "", "requires execution_timeout_minutes"),
+                ("0", "30", "must be a positive integer when set"),
+                ("1.5", "30", "must be a positive integer when set")):
+            with self.subTest(startup=startup, execution=execution):
+                rc, _, text = self.run_script(
+                    "submit.sh", INPUT_STARTUP_TIMEOUT_MINUTES=startup, INPUT_EXECUTION_TIMEOUT_MINUTES=execution)
+                self.assertEqual(rc, 1, text)
+                self.assertIn(f"::error::startup_timeout_minutes {message}", text)
+        self.assertFalse(self.calls("kubectl"))
+
+    def test_monitor_rejects_invalid_execution_seconds_before_cluster_calls(self):
+        self.configure([])
+        for seconds in ("0", "1.5"):
+            with self.subTest(seconds=seconds):
+                rc, _, text = self.run_script("monitor.sh", JOB_EXEC_TIMEOUT_SECONDS=seconds)
+                self.assertEqual(rc, 1, text)
+                self.assertIn("::error::JOB_EXEC_TIMEOUT_SECONDS must be a positive integer when set", text)
+        self.assertFalse(self.calls("kubectl"))
+
     def test_execution_timeout_rejects_overdue_and_accepts_on_time_late_observed_schedule(self):
         # Overdue PodScheduled (>= DEADLINE) observed before next sleep must timeout.
         for sched_offset in (60, 61):
@@ -2370,7 +2545,7 @@ class LifecycleTests(unittest.TestCase):
                 self.assertEqual(rc, 0, text)
                 self.assert_reported(outputs, "timeout", 1)
 
-        # On-time PodScheduled (< DEADLINE) starts execution budget from PodScheduled epoch.
+        # On-time PodScheduled (< DEADLINE) sets the initial monitor deadline.
         self.configure([pod(0, scheduled=EPOCH + 59)], now=EPOCH)
         rc, outputs, text = self.run_script(
             "submit.sh", INPUT_TIMEOUT_MINUTES="1", INPUT_EXECUTION_TIMEOUT_MINUTES="2")

@@ -50,7 +50,11 @@ inputs:
     required: false
     default: '60'
   execution_timeout_minutes:
-    description: 'Optional minutes allowed after all Pods reach PodScheduled (replaces remaining budget for execution monitoring when set; empty preserves shared timeout_minutes).'
+    description: 'Optional minutes allowed after all worker containers start (empty preserves shared timeout_minutes).'
+    required: false
+    default: ''
+  startup_timeout_minutes:
+    description: 'Optional minutes allowed after PodScheduled for image pull and container startup before execution_timeout_minutes begins (requires execution_timeout_minutes).'
     required: false
     default: ''
   host_volumes:
@@ -209,6 +213,7 @@ runs:
         INPUT_SSH_PORT: ${{ inputs.ssh_port }}
         INPUT_TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
         INPUT_EXECUTION_TIMEOUT_MINUTES: ${{ inputs.execution_timeout_minutes }}
+        INPUT_STARTUP_TIMEOUT_MINUTES: ${{ inputs.startup_timeout_minutes }}
       run: |
         echo "::group::Check action inputs and PodGroup availability"
         if [ -z "$INPUT_IMAGE" ]; then
@@ -238,6 +243,16 @@ runs:
         if [ -n "${INPUT_EXECUTION_TIMEOUT_MINUTES:-}" ] && ! [[ "${INPUT_EXECUTION_TIMEOUT_MINUTES}" =~ ^[1-9][0-9]*$ ]]; then
           echo "::error::execution_timeout_minutes must be a positive integer when set"
           exit 1
+        fi
+        if [ -n "${INPUT_STARTUP_TIMEOUT_MINUTES:-}" ]; then
+          if ! [[ "$INPUT_STARTUP_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::startup_timeout_minutes must be a positive integer when set"
+            exit 1
+          fi
+          if [ -z "${INPUT_EXECUTION_TIMEOUT_MINUTES:-}" ]; then
+            echo "::error::startup_timeout_minutes requires execution_timeout_minutes"
+            exit 1
+          fi
         fi
         if [ "$INPUT_NNODES" != "0" ]; then
           if timeout --signal=KILL 10s kubectl get crd podgroups.scheduling.x-k8s.io &> /dev/null; then
@@ -289,6 +304,7 @@ runs:
         INPUT_NAMESPACE: ${{ inputs.namespace }}
         INPUT_TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
         INPUT_EXECUTION_TIMEOUT_MINUTES: ${{ inputs.execution_timeout_minutes }}
+        INPUT_STARTUP_TIMEOUT_MINUTES: ${{ inputs.startup_timeout_minutes }}
         INPUT_HOST_VOLUMES: ${{ inputs.host_volumes }}
         INPUT_EXTRA_ENV: ${{ inputs.extra_env }}
         INPUT_MASTER_PORT: ${{ inputs.master_port }}
@@ -323,6 +339,8 @@ runs:
         JOB_START_TIME: ${{ steps.submit.outputs.start_time }}
         JOB_DEADLINE: ${{ steps.submit.outputs.deadline }}
         JOB_POD_DEADLINE: ${{ steps.submit.outputs.pod_deadline }}
+        JOB_EXEC_TIMEOUT_SECONDS: ${{ steps.submit.outputs.exec_timeout_seconds }}
+        JOB_STARTUP_TIMEOUT_SET: ${{ inputs.startup_timeout_minutes != '' }}
         INPUT_LAUNCH_MODE: ${{ inputs.launch_mode }}
         MASTER_RUNTIME_DIR: ${{ steps.submit.outputs.master_runtime_dir }}
         INPUT_NAMESPACE: ${{ inputs.namespace }}

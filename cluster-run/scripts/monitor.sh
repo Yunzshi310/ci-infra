@@ -19,6 +19,20 @@ NNODES="${INPUT_NNODES:-0}"
 START_TIME="${JOB_START_TIME:?}"
 DEADLINE="${JOB_DEADLINE:?}"
 POD_DEADLINE="${JOB_POD_DEADLINE:-$DEADLINE}"
+EXEC_TIMEOUT_SECONDS="${JOB_EXEC_TIMEOUT_SECONDS:-}"
+STARTUP_TIMEOUT_SET="${JOB_STARTUP_TIMEOUT_SET:-false}"
+EXEC_ANCHORED=true
+LOG_STREAM_DEADLINE=$DEADLINE
+if [ -n "$EXEC_TIMEOUT_SECONDS" ]; then
+  if ! [[ "$EXEC_TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "::error::JOB_EXEC_TIMEOUT_SECONDS must be a positive integer when set" >&2
+    exit 1
+  fi
+  EXEC_ANCHORED=false
+  # The forked log streamer cannot see deadline changes. The parent still
+  # stops it on timeout or cancellation; this cap allows it to survive startup.
+  LOG_STREAM_DEADLINE=$POD_DEADLINE
+fi
 TASK_FILE="/wl_nas/devops/ppu-dashboard/tasks/${JOB_NAME}.json"
 POD_W0="${JOB_NAME}-worker-0"
 FINAL_STATUS="failed"
@@ -70,7 +84,7 @@ print_failed_worker_logs() {
     if [ "$collect_log" = true ]; then
       log_pods+=("$pod")
     fi
-  done < <(printf '%s' "$POD_SNAPSHOT" | jq -r --arg master "$POD_W0" --arg mode "$mode" '
+  done < <(printf '%s' "$POD_SNAPSHOT" | jq -r --arg master "$POD_W0" --arg mode "$mode" --argjson exec_anchored "$EXEC_ANCHORED" '
     def container_states:
       map({name, waiting_reason: .state.waiting.reason,
         termination: (.state.terminated | if . == null then null else
@@ -80,7 +94,9 @@ print_failed_worker_logs() {
       any(.status.initContainerStatuses[]?, .status.containerStatuses[]?;
         (.state.terminated.exitCode // 0) != 0) or
       ($mode == "early_exit" and .metadata.name != $master and .status.phase == "Succeeded")) as $collect_log |
-    select($collect_log or .status.phase == "Unknown" or .metadata.deletionTimestamp != null) |
+    select($collect_log or .status.phase == "Unknown" or .metadata.deletionTimestamp != null or
+      ($mode == "snapshot_only" and ($exec_anchored | not) and .status.phase == "Pending" and
+        any(.status.initContainerStatuses[]?, .status.containerStatuses[]?; .state.waiting.reason != null))) |
     {pod: .metadata.name, node: .spec.nodeName, phase: .status.phase, pod_reason: .status.reason,
      deleting: (.metadata.deletionTimestamp != null),
      init_containers: ((.status.initContainerStatuses // []) | container_states),
@@ -140,7 +156,7 @@ fi
   _log_child=""
   trap 'kill "$_log_child" 2>/dev/null; wait "$_log_child" 2>/dev/null; exit 0' TERM INT
   while true; do
-    _remaining=$(( DEADLINE - $(date +%s) ))
+    _remaining=$(( LOG_STREAM_DEADLINE - $(date +%s) ))
     [ "$_remaining" -le 0 ] && break
     timeout --signal=TERM --kill-after=5s "${_remaining}s" \
       kubectl logs "$POD_W0" -c worker -n "$NAMESPACE" -f --pod-running-timeout=5s 2>/dev/null &
@@ -167,7 +183,7 @@ while true; do
   ELAPSED=$(( NOW - START_TIME ))
   REQUEST_SECONDS=$(( DEADLINE - NOW ))
   if [ "$REQUEST_SECONDS" -le 0 ]; then
-    FINAL_STATUS="timeout"
+    [ "$EXEC_ANCHORED" != true ] || FINAL_STATUS="timeout"
     REQUEST_SECONDS=$((SHUTDOWN_DEADLINE - NOW))
     [ "$REQUEST_SECONDS" -gt 0 ] || REQUEST_SECONDS=10
   fi
@@ -179,6 +195,38 @@ while true; do
     rc=$?
     [ "$(date +%s)" -lt "$DEADLINE" ] || FINAL_STATUS="timeout"
     exit "$rc"
+  fi
+  if [ "$EXEC_ANCHORED" = false ]; then
+    _started_count=0
+    STARTED_EPOCH=0
+    while IFS= read -r _ts; do
+      [ -n "$_ts" ] || continue
+      if _epoch=$(date -d "$_ts" +%s 2>/dev/null); then
+        _started_count=$(( _started_count + 1 ))
+        [ "$_epoch" -le "$STARTED_EPOCH" ] || STARTED_EPOCH=$_epoch
+      fi
+    done < <(printf '%s' "$POD_SNAPSHOT" | jq -r '
+      .items[] | .status.containerStatuses[0].state |
+      .running.startedAt // .terminated.startedAt // ""')
+
+    # A poll at the deadline can still observe a start that happened on time.
+    if [ "$_started_count" -eq "$NNODES" ] && [ "$STARTED_EPOCH" -gt 0 ] && [ "$STARTED_EPOCH" -lt "$DEADLINE" ]; then
+      [ "$STARTED_EPOCH" -ge "$START_TIME" ] || STARTED_EPOCH=$START_TIME
+      CANDIDATE_DEADLINE=$(( STARTED_EPOCH + EXEC_TIMEOUT_SECONDS ))
+      [ "$CANDIDATE_DEADLINE" -le "$POD_DEADLINE" ] || CANDIDATE_DEADLINE=$POD_DEADLINE
+      if [ "$STARTUP_TIMEOUT_SET" = true ] || [ "$CANDIDATE_DEADLINE" -gt "$DEADLINE" ]; then
+        DEADLINE=$CANDIDATE_DEADLINE
+      fi
+      SHUTDOWN_DEADLINE=$DEADLINE
+      [ "$MASTER_MULTI" != true ] || SHUTDOWN_DEADLINE=$((DEADLINE + 10))
+      EXEC_ANCHORED=true
+      echo "All ${NNODES} worker containers started (started_epoch=${STARTED_EPOCH}); execution deadline=${DEADLINE}"
+    elif [ "$NOW" -ge "$DEADLINE" ]; then
+      FINAL_STATUS="timeout"
+      echo "::error::Worker container startup/image pull timed out before all containers started (started=${_started_count}/${NNODES})"
+      print_failed_worker_logs snapshot_only
+      exit 0
+    fi
   fi
   if [ "$MASTER_MULTI" = true ]; then
     POD_SNAPSHOT=$(printf '%s' "$POD_SNAPSHOT" | jq --argjson deadline "$DEADLINE" --argjson pod_deadline "$POD_DEADLINE" --arg prefix "${JOB_NAME}-worker-" '

@@ -467,23 +467,28 @@ class StagingTests(unittest.TestCase):
 
     def test_master_action_inputs_and_internal_output_handoff(self):
         existing = {"nnodes", "nproc_per_node", "command", "image", "namespace", "timeout_minutes",
-                    "execution_timeout_minutes",
+                    "execution_timeout_minutes", "startup_timeout_minutes",
                     "host_volumes", "extra_env", "master_port", "cleanup_policy", "source_dir",
                     "node_selector", "container_options", "artifact_paths", "job_suffix", "dmesg_policy",
                     "rack_policy", "rack_count", "segment_policy", "log_dir"}
         self.assertEqual(set(self.action["inputs"]) - existing, {"launch_mode", "setup_command", "ssh_port"})
         for key, default in (("launch_mode", "each-node"), ("setup_command", ""), ("ssh_port", "2222"),
-                             ("execution_timeout_minutes", "")):
+                             ("execution_timeout_minutes", ""), ("startup_timeout_minutes", "")):
             self.assertEqual(str(self.action["inputs"][key]["default"]), default)
             self.assertIs(self.action["inputs"][key].get("required", False), False)
         steps = {step["id"]: step for step in self.action["runs"]["steps"] if "id" in step}
-        for key in ("launch_mode", "setup_command", "ssh_port", "execution_timeout_minutes"):
+        for key in ("launch_mode", "setup_command", "ssh_port", "execution_timeout_minutes", "startup_timeout_minutes"):
             self.assertEqual(steps["submit"]["env"]["INPUT_" + key.upper()], "${{ inputs." + key + " }}")
+        validate = next(step for step in self.action["runs"]["steps"]
+                        if step["name"] == "Validate inputs and check PodGroup CRD")
+        self.assertEqual(validate["env"]["INPUT_STARTUP_TIMEOUT_MINUTES"], "${{ inputs.startup_timeout_minutes }}")
         for name in ("monitor", "cleanup"):
             self.assertEqual(steps[name]["env"]["INPUT_LAUNCH_MODE"], "${{ inputs.launch_mode }}")
             self.assertEqual(steps[name]["env"]["MASTER_RUNTIME_DIR"], "${{ steps.submit.outputs.master_runtime_dir }}")
         self.assertEqual(steps["monitor"]["env"]["JOB_DEADLINE"], "${{ steps.submit.outputs.deadline }}")
         self.assertEqual(steps["monitor"]["env"]["JOB_POD_DEADLINE"], "${{ steps.submit.outputs.pod_deadline }}")
+        self.assertEqual(steps["monitor"]["env"]["JOB_EXEC_TIMEOUT_SECONDS"], "${{ steps.submit.outputs.exec_timeout_seconds }}")
+        self.assertEqual(steps["monitor"]["env"]["JOB_STARTUP_TIMEOUT_SET"], "${{ inputs.startup_timeout_minutes != '' }}")
         self.assertEqual(steps["cleanup"]["if"], "always()")
 
     def test_rack_policy_input_is_optional_and_reaches_submission(self):
@@ -523,21 +528,30 @@ class StagingTests(unittest.TestCase):
                     self.assertIn("::error::", result.stdout + result.stderr)
         self.assertFalse((self.root / "calls.jsonl").exists(), "Standalone preflight must not contact a cluster")
 
-    def test_preflight_validates_timeout_and_execution_timeout(self):
+    def test_preflight_validates_scheduling_startup_and_execution_timeouts(self):
         self.fake("kubectl")
         self.fake("timeout")
         script = self.step("Validate inputs and check PodGroup CRD")
         env = dict(self.env, INPUT_IMAGE="fixture:latest", INPUT_COMMAND="exit 0", INPUT_NNODES="0",
                    INPUT_LAUNCH_MODE="each-node", INPUT_SSH_PORT="2222",
                    INPUT_TIMEOUT_MINUTES="90", INPUT_EXECUTION_TIMEOUT_MINUTES="")
-        for tmin, emin, expected in (("90", "", 0), ("90", "30", 0), ("0", "", 1),
-                                     ("-5", "30", 1), ("90", "0", 1), ("90", "abc", 1)):
-            with self.subTest(timeout_minutes=tmin, execution_timeout_minutes=emin):
+        for tmin, emin, smin, error in (
+                ("90", "", "", ""), ("90", "30", "", ""), ("90", "30", "45", ""),
+                ("0", "", "", "timeout_minutes must be a positive integer"),
+                ("-5", "30", "", "timeout_minutes must be a positive integer"),
+                ("90", "0", "", "execution_timeout_minutes must be a positive integer when set"),
+                ("90", "abc", "", "execution_timeout_minutes must be a positive integer when set"),
+                ("90", "", "45", "startup_timeout_minutes requires execution_timeout_minutes"),
+                ("90", "30", "0", "startup_timeout_minutes must be a positive integer when set"),
+                ("90", "30", "1.5", "startup_timeout_minutes must be a positive integer when set")):
+            with self.subTest(timeout_minutes=tmin, execution_timeout_minutes=emin, startup_timeout_minutes=smin):
                 result = self.shell(script, dict(env, INPUT_TIMEOUT_MINUTES=tmin,
-                                                 INPUT_EXECUTION_TIMEOUT_MINUTES=emin))
-                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
-                if expected:
-                    self.assertIn("::error::", result.stdout + result.stderr)
+                                                 INPUT_EXECUTION_TIMEOUT_MINUTES=emin,
+                                                 INPUT_STARTUP_TIMEOUT_MINUTES=smin))
+                self.assertEqual(result.returncode, int(bool(error)), result.stdout + result.stderr)
+                if error:
+                    self.assertIn(f"::error::{error}", result.stdout + result.stderr)
+        self.assertFalse((self.root / "calls.jsonl").exists())
 
     def test_ci_covers_real_runtime_and_installer_with_required_linux_tools(self):
         steps = self.workflow["jobs"]["checks"]["steps"]
