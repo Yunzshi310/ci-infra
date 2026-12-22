@@ -12,6 +12,7 @@ if [ -z "${GITHUB_ACTION_PATH:-}" ] || [ ! -f "${GITHUB_ACTION_PATH}/action.yml"
 fi
 
 POLL_INTERVAL=30
+LOG_DRAIN_TIMEOUT=5
 JOB_NAME="${JOB_NAME:?}"
 NAMESPACE="${INPUT_NAMESPACE:-default}"
 NNODES="${INPUT_NNODES:-0}"
@@ -22,6 +23,7 @@ POD_DEADLINE="${JOB_POD_DEADLINE:-$DEADLINE}"
 EXEC_TIMEOUT_SECONDS="${JOB_EXEC_TIMEOUT_SECONDS:-}"
 STARTUP_TIMEOUT_SET="${JOB_STARTUP_TIMEOUT_SET:-false}"
 EXEC_ANCHORED=true
+_started_count=0
 LOG_STREAM_DEADLINE=$DEADLINE
 if [ -n "$EXEC_TIMEOUT_SECONDS" ]; then
   if ! [[ "$EXEC_TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
@@ -37,13 +39,17 @@ TASK_FILE="/wl_nas/devops/ppu-dashboard/tasks/${JOB_NAME}.json"
 POD_W0="${JOB_NAME}-worker-0"
 FINAL_STATUS="failed"
 LOG_PID=""
+LOG_FORMAT_PID=""
 WAIT_PID=""
 DRAIN_LOGS=false
 LAUNCH_MODE="${INPUT_LAUNCH_MODE:-each-node}"
 MASTER_MULTI=false
 [ "$LAUNCH_MODE" != master ] || [ "$NNODES" -le 1 ] || MASTER_MULTI=true
 SHUTDOWN_DEADLINE=$DEADLINE
-[ "$MASTER_MULTI" != true ] || SHUTDOWN_DEADLINE=$((DEADLINE + 10))
+# Master shutdown grace applies to execution, not to pulling worker images.
+if [ "$MASTER_MULTI" = true ] && [ "$EXEC_ANCHORED" = true ]; then
+  SHUTDOWN_DEADLINE=$((DEADLINE + 10))
+fi
 READY_WORKERS=" "
 NOT_READY_SINCE=()
 
@@ -119,31 +125,60 @@ print_failed_worker_logs() {
   done
 }
 
-_on_exit() {
-  local rc=$?
-  trap - EXIT TERM INT
-  if [ -n "$WAIT_PID" ]; then
-    kill "$WAIT_PID" 2>/dev/null || true
-    wait "$WAIT_PID" 2>/dev/null || true
+_stop_child() {
+  local pid=$1
+  [ -n "$pid" ] || return 0
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+}
+
+_report_and_exit() {
+  _stop_child "$WAIT_PID"
+  _stop_child "$LOG_PID"
+  if [ -n "$LOG_FORMAT_PID" ]; then
+    wait "$LOG_FORMAT_PID" 2>/dev/null || true
   fi
-  if [ -n "$LOG_PID" ]; then
-    if [ "$DRAIN_LOGS" != true ]; then
-      kill "$LOG_PID" 2>/dev/null || true
-    fi
-    wait "$LOG_PID" 2>/dev/null || true
-  fi
+  # Do not re-enter finalization once reporting has begun.
+  trap '' TERM INT
   JOB_STATUS="$FINAL_STATUS" JOB_START_TIME="$START_TIME" \
     bash "$(dirname "${BASH_SOURCE[0]}")/report-job.sh" || true
-  exit "$rc"
+  exit "$1"
 }
-_on_signal() {
+
+_mark_cancelled() {
   echo "Workload monitoring cancelled"
   FINAL_STATUS="cancelled"
   DRAIN_LOGS=false
   set_output "job_status" "$FINAL_STATUS"
+}
+
+_on_drain_signal() {
+  trap '' TERM INT
+  trap - EXIT
+  _mark_cancelled
+  _report_and_exit 130
+}
+
+_on_exit() {
+  trap '_on_drain_signal' TERM INT
+  trap - EXIT
+  if [ "$DRAIN_LOGS" = true ] && [ -n "$LOG_PID" ]; then
+    # The follower can still be blocked until POD_DEADLINE. Give it a short
+    # wall-clock grace to flush without delaying cancellation in a long wait.
+    local ticks=$(( LOG_DRAIN_TIMEOUT * 10 ))
+    while [ "$ticks" -gt 0 ] && kill -0 "$LOG_PID" 2>/dev/null; do
+      /bin/sleep 0.1
+      ticks=$(( ticks - 1 ))
+    done
+  fi
+  _report_and_exit "$1"
+}
+
+_on_signal() {
+  _mark_cancelled
   exit 130
 }
-trap '_on_exit' EXIT
+trap '_on_exit "$?"' EXIT
 trap '_on_signal' TERM INT
 
 if [ "$MASTER_MULTI" = true ]; then
@@ -154,7 +189,7 @@ fi
 (
   trap - EXIT
   _log_child=""
-  trap 'kill "$_log_child" 2>/dev/null; wait "$_log_child" 2>/dev/null; exit 0' TERM INT
+  trap '_stop_child "$_log_child"; exit 0' TERM INT
   while true; do
     _remaining=$(( LOG_STREAM_DEADLINE - $(date +%s) ))
     [ "$_remaining" -le 0 ] && break
@@ -175,8 +210,10 @@ fi
     _log_child=$!
     wait "$_log_child" || true
   done
-) > >(sed -u 's/^/[worker-0] /') &
-LOG_PID=$!
+) | sed -u 's/^/[worker-0] /' &
+# Keep the follower (pipeline leader) and formatter waitable during cleanup.
+LOG_FORMAT_PID=$!
+LOG_PID=$(jobs -p %+ 2>/dev/null || true)
 
 while true; do
   NOW=$(date +%s)
@@ -221,11 +258,6 @@ while true; do
       [ "$MASTER_MULTI" != true ] || SHUTDOWN_DEADLINE=$((DEADLINE + 10))
       EXEC_ANCHORED=true
       echo "All ${NNODES} worker containers started (started_epoch=${STARTED_EPOCH}); execution deadline=${DEADLINE}"
-    elif [ "$NOW" -ge "$DEADLINE" ]; then
-      FINAL_STATUS="timeout"
-      echo "::error::Worker container startup/image pull timed out before all containers started (started=${_started_count}/${NNODES})"
-      print_failed_worker_logs snapshot_only
-      exit 0
     fi
   fi
   if [ "$MASTER_MULTI" = true ]; then
@@ -323,6 +355,8 @@ while true; do
       fi
       case "$phase" in
         Succeeded)
+          # A successful exit does not make a start at the startup deadline on time.
+          if [ "$EXEC_ANCHORED" = false ] && [ "$STARTED_EPOCH" -ge "$DEADLINE" ]; then continue; fi
           SUCCEEDED=$(( SUCCEEDED + 1 ))
           if [ "$pod_name" = "$POD_W0" ]; then
             MASTER_COMPLETED=1
@@ -376,7 +410,7 @@ while true; do
     continue
   fi
 
-  if [ "$TIMED_OUT" -gt 0 ]; then
+  if [ "$TIMED_OUT" -gt 0 ] && { [ "$EXEC_ANCHORED" = true ] || [ "$NOW" -lt "$DEADLINE" ]; }; then
     FINAL_STATUS="timeout"
     echo "::error::Master allocation reached its framework deadline"
     print_failed_worker_logs
@@ -384,7 +418,11 @@ while true; do
   fi
 
   if [ "$NOW" -ge "$DEADLINE" ]; then
-    echo "::error::Workload exceeded the $(( DEADLINE - START_TIME ))s scheduling and execution budget"
+    if [ "$EXEC_ANCHORED" = false ]; then
+      echo "::error::Worker container startup/image pull timed out before all containers started (started=${_started_count}/${NNODES})"
+    else
+      echo "::error::Workload exceeded the $(( DEADLINE - START_TIME ))s scheduling and execution budget"
+    fi
     print_failed_worker_logs snapshot_only
     exit 0
   fi
