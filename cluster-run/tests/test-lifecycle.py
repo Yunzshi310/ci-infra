@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import select
 import shlex
 import shutil
 import signal
@@ -67,7 +68,8 @@ def fake_command(tool, args):
     root = Path(os.environ["LIFECYCLE_FIXTURE"])
     fixture = json.loads((root / "fixture.json").read_text())
     with (root / "calls.jsonl").open("a") as calls:
-        calls.write(json.dumps({"tool": tool, "args": args, "pid": os.getpid()}) + "\n")
+        calls.write(json.dumps({"tool": tool, "args": args, "pid": os.getpid(),
+                                "pgid": os.getpgrp(), "sid": os.getsid(0)}) + "\n")
 
     def clock(advance=0, skip_polls=False):
         with (root / "clock").open("r+") as handle:
@@ -112,6 +114,11 @@ def fake_command(tool, args):
         return 0
 
     if tool == "timeout":
+        if args[-1] == "cat":
+            try:
+                return subprocess.run(["cat"], timeout=float(args[-2].removesuffix("s"))).returncode
+            except subprocess.TimeoutExpired:
+                return 124
         command = next(i for i, arg in enumerate(args) if arg == "kubectl")
         child = subprocess.Popen(args[command:], env={**os.environ,
                                  "LIFECYCLE_API_TIMEOUT": args[command - 1]})
@@ -216,6 +223,17 @@ def fake_command(tool, args):
             lines = fixture.get("logs", ["early training log", "final training log"])
             print("\n".join(lines[:-1]), flush=True)
             (root / "logs-started").touch()
+            if fixture.get("flood_logs") and "-f" in args:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                while not (root / "flood-logs").exists():
+                    time.sleep(0.01)
+                fd = sys.stdout.fileno()
+                while True:
+                    if not select.select([], [fd], [], 0.2)[1]:
+                        (root / "logs-backpressured").touch()
+                    # Short formatted lines leave too little space even for
+                    # the reporter's small status messages when the sink fills.
+                    os.write(fd, b"x\n" * 256)
             if fixture.get("block_logs") and "-f" in args:
                 while not (root / "release-logs").exists():
                     time.sleep(0.05)
@@ -243,6 +261,9 @@ def fake_command(tool, args):
                 if frame["at"] <= clock():
                     items = frame["pods"]
             if args[1] == "pod":
+                if fixture.get("block_log_phase"):
+                    (root / "log-phase-waiting").touch()
+                    time.sleep(30)
                 name = args[2]
                 item = next((item for item in items if item["metadata"]["name"] == name), None)
                 if item is None:
@@ -317,11 +338,18 @@ class LifecycleTests(unittest.TestCase):
 
     def stop_processes(self):
         for process in self.processes:
+            self.kill_process_groups(process)
+            process.wait()
+
+    def process_groups(self, process):
+        return {process.pid} | {call["pgid"] for call in self.calls() if call["sid"] == process.pid}
+
+    def kill_process_groups(self, process):
+        for group in self.process_groups(process):
             try:
-                os.killpg(process.pid, signal.SIGKILL)
+                os.killpg(group, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            process.wait()
 
     def configure(self, pods, now=EPOCH, later=(), **options):
         def named(items):
@@ -357,13 +385,14 @@ class LifecycleTests(unittest.TestCase):
         self.processes.append(process)
         return process, output
 
-    def finish(self, process, output, timeout=60):
+    def finish(self, process, output, timeout=60, prefix=""):
         try:
             text, _ = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            text, _ = process.communicate()
-            self.fail("Lifecycle script hung or left an open log pipe:\n" + text)
+            self.kill_process_groups(process)
+            text, _ = process.communicate(timeout=3)
+            self.fail("Lifecycle script hung or left an open log pipe:\n" + prefix + text)
+        text = prefix + text
         self.assertNotIn("Traceback", text)
         outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
         return process.returncode, outputs, text
@@ -378,16 +407,32 @@ class LifecycleTests(unittest.TestCase):
                 self.fail(f"Script did not reach {marker}")
             time.sleep(0.01)
 
+    def read_until(self, process, line, timeout=3):
+        deadline = time.monotonic() + timeout
+        text = bytearray()
+        needle = line.encode()
+        while needle not in text:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+                self.fail(f"Script did not print {line!r}: {text!r}")
+            chunk = os.read(process.stdout.fileno(), 4096)
+            if not chunk:
+                self.fail(f"Script exited before printing {line!r}: {text!r}")
+            text.extend(chunk)
+        return text.decode()
+
     def assert_no_process_group_children(self, process):
+        groups = self.process_groups(process)
         deadline = time.monotonic() + 1
-        while True:
-            try:
-                os.killpg(process.pid, 0)
-            except ProcessLookupError:
-                return
-            if time.monotonic() >= deadline:
-                self.fail("Residual lifecycle subprocesses")
-            time.sleep(0.01)
+        for group in groups:
+            while True:
+                try:
+                    os.killpg(group, 0)
+                except ProcessLookupError:
+                    break
+                if time.monotonic() >= deadline:
+                    self.fail(f"Residual lifecycle subprocesses in group {group}")
+                time.sleep(0.01)
 
     def assert_reported(self, outputs, status, count):
         self.assertEqual(outputs["job_status"], status)
@@ -424,42 +469,39 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(len([call for call in self.calls("kubectl")
                               if call["args"][0] == "logs"]), 1)
 
-    def start_terminal_log_drain(self, phase):
+    def start_terminal_log_drain(self, phase, ready_marker="logs-started", **options):
         scheduled, started, finished = (EPOCH + offset for offset in (10, 20, 69))
         running = [pod(i, "Running", scheduled, started=started) for i in range(2)]
         terminal = [pod(0, phase, scheduled, started=started, finished=finished), running[1]]
         self.configure(running, now=finished - 30, later=[(finished, terminal)],
-                       block_sleep=True, block_logs=True)
-        # Synchronize with the real-time drain loop, not the preceding terminal
-        # snapshot or the fake polling sleep. Leave the drain timing unchanged.
-        monitor = self.scripts / "monitor.sh"
-        monitor.write_text(monitor.read_text().replace(
-            "      /bin/sleep 0.1\n",
-            '      : > "$LIFECYCLE_FIXTURE/logs-draining"\n      /bin/sleep 0.1\n'))
+                       block_sleep=True, block_logs=True, **options)
         process, output = self.start(
             "monitor.sh", INPUT_LAUNCH_MODE="master", INPUT_NNODES="2",
             JOB_DEADLINE=str(EPOCH + 70), JOB_POD_DEADLINE=str(EPOCH + 240),
             JOB_EXEC_TIMEOUT_SECONDS="60")
-        self.wait_for("sleep-waiting", process, timeout=3)
-        self.wait_for("logs-started", process, timeout=3)
+        # Fixture setup is not part of the 8s drain or 3s cancellation budget.
+        self.wait_for("sleep-waiting", process, timeout=8)
+        self.wait_for(ready_marker, process, timeout=8)
         (self.root / "release-sleep").touch()
-        self.wait_for("logs-draining", process, timeout=3)
-        return process, output
+        line = ("Master completed successfully; worker services will be cleaned up\n"
+                if phase == "Succeeded" else "::endgroup::\n")
+        return process, output, self.read_until(process, line)
 
     def test_monitor_terminal_log_drain_keeps_final_lines(self):
-        process, output = self.start_terminal_log_drain("Succeeded")
+        process, output, prefix = self.start_terminal_log_drain("Succeeded")
         (self.root / "release-logs").touch()
-        rc, outputs, text = self.finish(process, output, timeout=3)
+        rc, outputs, text = self.finish(process, output, timeout=3, prefix=prefix)
         self.assertEqual(rc, 0, text)
         self.assert_reported(outputs, "succeeded", 2)
         self.assertIn("[worker-0] final training log\n", text)
+        self.assertIn(f"Job: {self.env['JOB_NAME']} | Status: succeeded", text)
         self.assert_no_process_group_children(process)
 
     def assert_blocked_terminal_log_drain(self, phase, status):
-        process, output = self.start_terminal_log_drain(phase)
+        process, output, prefix = self.start_terminal_log_drain(phase)
         # The fake timeout holds a blocked follower for 10 seconds unless the
         # monitor stops it. Reporting must finish inside the shorter drain budget.
-        rc, outputs, text = self.finish(process, output, timeout=8)
+        rc, outputs, text = self.finish(process, output, timeout=8, prefix=prefix)
         self.assertEqual(rc, 0, text)
         self.assert_reported(outputs, status, 2)
         self.assertIn("[worker-0] early training log\n", text)
@@ -474,13 +516,61 @@ class LifecycleTests(unittest.TestCase):
         self.assert_blocked_terminal_log_drain("Failed", "failed")
 
     def test_monitor_sigterm_during_terminal_log_drain_reports_cancellation(self):
-        process, output = self.start_terminal_log_drain("Succeeded")
+        process, output, prefix = self.start_terminal_log_drain("Succeeded")
         process.send_signal(signal.SIGTERM)
-        rc, outputs, text = self.finish(process, output, timeout=3)
+        rc, outputs, text = self.finish(process, output, timeout=3, prefix=prefix)
         self.assertEqual(rc, 130, text)
         self.assert_reported(outputs, "cancelled", 2)
         self.assertIn("Workload monitoring cancelled", text)
         self.assert_no_process_group_children(process)
+
+    def test_monitor_sigterm_interrupts_log_phase_lookup(self):
+        process, output, prefix = self.start_terminal_log_drain(
+            "Succeeded", ready_marker="log-phase-waiting", first_log_error=True, block_log_phase=True)
+        process.send_signal(signal.SIGTERM)
+        rc, outputs, text = self.finish(process, output, timeout=3, prefix=prefix)
+        self.assertEqual(rc, 130, text)
+        self.assert_reported(outputs, "cancelled", 2)
+        self.assert_no_process_group_children(process)
+
+    def assert_report_with_a_backed_up_log_formatter(self, cancelled=False):
+        # Use the real formatter with TERM ignored and a shared stdout/stderr
+        # pipe, so shell job notifications can also stall the monitor.
+        sed = self.bin / "sed"
+        real_sed = shlex.quote(shutil.which("sed", path=self.env["PATH"]))
+        sed.write_text(f"#!/bin/sh\n[ \"$1\" != -u ] || trap '' TERM\nexec {real_sed} \"$@\"\n")
+        sed.chmod(0o755)
+        task = self.root / "tasks" / (self.env["JOB_NAME"] + ".json")
+        task.parent.mkdir()
+        task.write_text(json.dumps({"status": "running", "end_time": ""}))
+        process, output, prefix = self.start_terminal_log_drain("Succeeded", flood_logs=True)
+        self.addCleanup(process.stdout.close)
+        deadline = time.monotonic() + 8
+        # Don't read the log sink again until both the monitor and the dashboard
+        # record are finished. Reading sooner can unblock the reporter's echoes.
+        (self.root / "flood-logs").touch()
+        self.wait_for("logs-backpressured", process, timeout=3)
+        if cancelled:
+            process.send_signal(signal.SIGTERM)
+        try:
+            process.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            self.fail(f"Monitor did not exit with the log sink blocked:\n{output.read_text()}\n"
+                      f"Dashboard record: {task.read_text()}")
+        status = "cancelled" if cancelled else "succeeded"
+        record = json.loads(task.read_text())
+        self.assertEqual(record["status"], status)
+        self.assertTrue(record["end_time"], record)
+        self.assert_no_process_group_children(process)
+        rc, outputs, text = self.finish(process, output, timeout=3, prefix=prefix)
+        self.assertEqual(rc, 130 if cancelled else 0, text)
+        self.assert_reported(outputs, status, 2)
+
+    def test_monitor_reports_with_a_backed_up_log_formatter(self):
+        self.assert_report_with_a_backed_up_log_formatter()
+
+    def test_monitor_cancellation_reports_with_a_backed_up_log_formatter(self):
+        self.assert_report_with_a_backed_up_log_formatter(cancelled=True)
 
     def test_monitor_preserves_logs_and_reports_container_exit_one(self):
         self.configure([pod(0, "Failed", EPOCH - 20, started=EPOCH - 10,
@@ -523,7 +613,8 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(outputs["duration_seconds"], "60")
         monitor_sleeps = [call["args"] for call in self.calls()[before:] if call["tool"] == "sleep"]
         self.assertEqual(monitor_sleeps, [["27"]])
-        budgets = [call["args"][2] for call in self.calls("timeout") if "logs" in call["args"]]
+        budgets = [call["args"][call["args"].index("kubectl") - 1]
+                   for call in self.calls("timeout") if "logs" in call["args"]]
         self.assertEqual(budgets, ["27s"])
 
     def test_sigterm_finalizes_both_steps_and_reaps_log_children(self):
@@ -2196,7 +2287,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertNotIn("-f", logs[1])
         final_timeout = [call["args"] for call in self.calls("timeout")
                          if "logs" in call["args"] and "-f" not in call["args"]]
-        self.assertEqual(final_timeout[0][2], "10s")
+        self.assertEqual(final_timeout[0][final_timeout[0].index("kubectl") - 1], "10s")
 
     def test_submission_waits_for_old_pods_within_original_budget(self):
         self.configure([pod(0)], stale_pods_until=EPOCH + 120)
@@ -2536,19 +2627,31 @@ class LifecycleTests(unittest.TestCase):
 
         # A worker stuck pulling the image gets only the startup window, not the pod cap
         # or master shutdown grace. The log follower cannot move the monitor's clock.
-        for reason in ("ContainerCreating", "ImagePullBackOff"):
+        for reason in ("ContainerCreating", "ImagePullBackOff", None):
             with self.subTest(reason=reason):
-                pending[1]["status"]["containerStatuses"][0]["state"]["waiting"]["reason"] = reason
-                self.configure([master, pending[1]], now=startup_deadline - 30, block_logs=True)
+                waiting = pod(1, scheduled=scheduled)
+                if reason is None:
+                    del waiting["status"]["containerStatuses"]
+                else:
+                    waiting["status"]["containerStatuses"][0]["state"]["waiting"]["reason"] = reason
+                self.configure([master, waiting], now=startup_deadline - 30, block_logs=True)
                 rc, outputs, text = self.run_script("monitor.sh", **monitor_env)
                 self.assertEqual(rc, 0, text)
                 self.assert_reported(outputs, "timeout", 2)
                 self.assertEqual(int((self.root / "clock").read_text()), startup_deadline)
                 self.assertIn("::error::Worker container startup/image pull timed out before all containers started (started=1/2)", text)
-                status, = [json.loads(line.removeprefix("Worker pod status: ")) for line in text.splitlines()
-                           if line.startswith("Worker pod status: ")]
+                statuses = [json.loads(line.removeprefix("Worker pod status: ")) for line in text.splitlines()
+                            if line.startswith("Worker pod status: ")]
+                self.assertEqual(len(statuses), 1, text)
+                status = statuses[0]
                 self.assertEqual(status["phase"], "Pending")
-                self.assertEqual(status["containers"][0]["waiting_reason"], reason)
+                self.assertEqual(status["node"], "node-1")
+                if reason is None:
+                    self.assertEqual(status["containers"], [])
+                else:
+                    self.assertEqual(status["containers"][0]["waiting_reason"], reason)
+                self.assertFalse(any(call["args"][:2] == ["logs", status["pod"]]
+                                     for call in self.calls("kubectl")))
 
     def test_only_explicit_startup_timeout_can_shorten_initial_deadline(self):
         started = EPOCH + 15

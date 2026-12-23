@@ -13,6 +13,7 @@ fi
 
 POLL_INTERVAL=30
 LOG_DRAIN_TIMEOUT=5
+STOP_GRACE_TICKS=3
 JOB_NAME="${JOB_NAME:?}"
 NAMESPACE="${INPUT_NAMESPACE:-default}"
 NNODES="${INPUT_NNODES:-0}"
@@ -39,7 +40,7 @@ TASK_FILE="/wl_nas/devops/ppu-dashboard/tasks/${JOB_NAME}.json"
 POD_W0="${JOB_NAME}-worker-0"
 FINAL_STATUS="failed"
 LOG_PID=""
-LOG_FORMAT_PID=""
+LOG_STREAM_DIR=""
 WAIT_PID=""
 DRAIN_LOGS=false
 LAUNCH_MODE="${INPUT_LAUNCH_MODE:-each-node}"
@@ -101,8 +102,7 @@ print_failed_worker_logs() {
         (.state.terminated.exitCode // 0) != 0) or
       ($mode == "early_exit" and .metadata.name != $master and .status.phase == "Succeeded")) as $collect_log |
     select($collect_log or .status.phase == "Unknown" or .metadata.deletionTimestamp != null or
-      ($mode == "snapshot_only" and ($exec_anchored | not) and .status.phase == "Pending" and
-        any(.status.initContainerStatuses[]?, .status.containerStatuses[]?; .state.waiting.reason != null))) |
+      ($mode == "snapshot_only" and ($exec_anchored | not) and .status.phase == "Pending")) |
     {pod: .metadata.name, node: .spec.nodeName, phase: .status.phase, pod_reason: .status.reason,
      deleting: (.metadata.deletionTimestamp != null),
      init_containers: ((.status.initContainerStatuses // []) | container_states),
@@ -125,28 +125,57 @@ print_failed_worker_logs() {
   done
 }
 
-_stop_child() {
-  local pid=$1
-  [ -n "$pid" ] || return 0
-  kill "$pid" 2>/dev/null || true
-  wait "$pid" 2>/dev/null || true
+_wait_for_stop() {
+  local ticks=$1
+  shift
+  while [ "$ticks" -gt 0 ] && kill -0 -- "$@" 2>/dev/null; do
+    /bin/sleep 0.1
+    ticks=$(( ticks - 1 ))
+  done
 }
 
-_report_and_exit() {
-  _stop_child "$WAIT_PID"
-  _stop_child "$LOG_PID"
-  if [ -n "$LOG_FORMAT_PID" ]; then
-    wait "$LOG_FORMAT_PID" 2>/dev/null || true
+_stop_children() {
+  local pid
+  local -a targets=()
+  [ -z "$WAIT_PID" ] || targets+=("$WAIT_PID")
+  [ -z "$LOG_PID" ] || targets+=("-$LOG_PID")
+  if [ -n "${targets[0]:-}" ]; then
+    if kill -0 -- "${targets[@]}" 2>/dev/null; then
+      kill -TERM -- "${targets[@]}" 2>/dev/null || true
+      _wait_for_stop "$STOP_GRACE_TICKS" "${targets[@]}"
+      if kill -0 -- "${targets[@]}" 2>/dev/null; then
+        kill -KILL -- "${targets[@]}" 2>/dev/null || true
+        _wait_for_stop "$STOP_GRACE_TICKS" "${targets[@]}"
+      fi
+    fi
+    # Only collect exit statuses; don't wait on a process still in the kernel.
+    for pid in "$WAIT_PID" "$LOG_PID"; do
+      if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+        wait "$pid" 2>/dev/null || true
+      fi
+    done
   fi
+  [ -z "$LOG_STREAM_DIR" ] || rm -rf -- "$LOG_STREAM_DIR" 2>/dev/null || true
+}
+
+# Bash job notifications can otherwise block on the same pipe as stdout.
+_report_and_exit() {
+  local report
+  _stop_children
   # Do not re-enter finalization once reporting has begun.
   trap '' TERM INT
-  JOB_STATUS="$FINAL_STATUS" JOB_START_TIME="$START_TIME" \
-    bash "$(dirname "${BASH_SOURCE[0]}")/report-job.sh" || true
+  # Let the reporter finalize outputs and the task record before writing to
+  # the possibly full log sink. The separate fd 3 for masks stays untouched.
+  report=$({
+    JOB_STATUS="$FINAL_STATUS" JOB_START_TIME="$START_TIME" \
+      bash "$_guard_script_dir/report-job.sh" || true
+    [ "$FINAL_STATUS" != cancelled ] || echo "Workload monitoring cancelled"
+  } 2>&1)
+  [ -z "$report" ] || timeout --foreground --signal=KILL 1s cat <<< "$report" || true
   exit "$1"
-}
+} 2>/dev/null
 
 _mark_cancelled() {
-  echo "Workload monitoring cancelled"
   FINAL_STATUS="cancelled"
   DRAIN_LOGS=false
   set_output "job_status" "$FINAL_STATUS"
@@ -163,13 +192,9 @@ _on_exit() {
   trap '_on_drain_signal' TERM INT
   trap - EXIT
   if [ "$DRAIN_LOGS" = true ] && [ -n "$LOG_PID" ]; then
-    # The follower can still be blocked until POD_DEADLINE. Give it a short
-    # wall-clock grace to flush without delaying cancellation in a long wait.
-    local ticks=$(( LOG_DRAIN_TIMEOUT * 10 ))
-    while [ "$ticks" -gt 0 ] && kill -0 "$LOG_PID" 2>/dev/null; do
-      /bin/sleep 0.1
-      ticks=$(( ticks - 1 ))
-    done
+    # Give the whole log group time to flush, reserving part of the same
+    # wall-clock budget for TERM, KILL and reaping.
+    _wait_for_stop "$(( LOG_DRAIN_TIMEOUT * 10 - 2 * STOP_GRACE_TICKS ))" "-$LOG_PID"
   fi
   _report_and_exit "$1"
 }
@@ -186,34 +211,54 @@ if [ "$MASTER_MULTI" = true ]; then
 else
   echo "Streaming worker-0 logs; waiting for all ${NNODES} worker pods to finish"
 fi
-(
-  trap - EXIT
-  _log_child=""
-  trap '_stop_child "$_log_child"; exit 0' TERM INT
+stream_worker_logs() {
+  local remaining phase
   while true; do
-    _remaining=$(( LOG_STREAM_DEADLINE - $(date +%s) ))
-    [ "$_remaining" -le 0 ] && break
-    timeout --signal=TERM --kill-after=5s "${_remaining}s" \
-      kubectl logs "$POD_W0" -c worker -n "$NAMESPACE" -f --pod-running-timeout=5s 2>/dev/null &
-    _log_child=$!
-    wait "$_log_child" && break
-    _phase=$(timeout --signal=KILL 10s kubectl get pod "$POD_W0" -n "$NAMESPACE" -o jsonpath='{.status.phase}' 2>/dev/null || true)
-    case "$_phase" in
+    remaining=$(( LOG_STREAM_DEADLINE - $(date +%s) ))
+    [ "$remaining" -le 0 ] && break
+    timeout --foreground --signal=TERM --kill-after=5s "${remaining}s" \
+      kubectl logs "$POD_W0" -c worker -n "$NAMESPACE" -f --pod-running-timeout=5s &
+    wait "$!" && break
+    # Wait on a background query so the TERM trap need not wait for its API deadline.
+    timeout --foreground --signal=KILL 10s \
+      kubectl get pod "$POD_W0" -n "$NAMESPACE" -o jsonpath='{.status.phase}' > "$LOG_STREAM_DIR/phase" &
+    wait "$!" || true
+    IFS= read -r phase < "$LOG_STREAM_DIR/phase" || true
+    case "$phase" in
       Succeeded|Failed)
-        timeout --signal=TERM --kill-after=5s 10s kubectl logs "$POD_W0" -c worker -n "$NAMESPACE" 2>/dev/null &
-        _log_child=$!
-        wait "$_log_child" || true
+        timeout --foreground --signal=TERM --kill-after=5s 10s kubectl logs "$POD_W0" -c worker -n "$NAMESPACE" &
+        wait "$!" || true
         break
         ;;
     esac
     sleep 3 &
-    _log_child=$!
-    wait "$_log_child" || true
+    wait "$!" || true
   done
-) | sed -u 's/^/[worker-0] /' &
-# Keep the follower (pipeline leader) and formatter waitable during cleanup.
-LOG_FORMAT_PID=$!
-LOG_PID=$(jobs -p %+ 2>/dev/null || true)
+}
+
+# Bash job control creates one private process group, even without setsid.
+# Disable it inside the group and use timeout --foreground to keep all children
+# in that group. The FIFO lets the supervisor wait for the formatter separately.
+_log_start_cancelled=false
+trap '_log_start_cancelled=true' TERM INT
+if LOG_STREAM_DIR=$(mktemp -d "${TMPDIR:-/tmp}/cluster-run-logs.XXXXXXXX") && mkfifo "$LOG_STREAM_DIR/stream"; then
+  set -m
+  (
+    set +m
+    trap - EXIT
+    # All children also receive TERM. Reap them here when they cooperate; the
+    # monitor will escalate if any are stuck (including the formatter's writes).
+    trap 'trap "" TERM INT; wait; exit 0' TERM INT
+    sed -u 's/^/[worker-0] /' < "$LOG_STREAM_DIR/stream" &
+    formatter=$!
+    stream_worker_logs > "$LOG_STREAM_DIR/stream"
+    wait "$formatter" || true
+  ) 2>/dev/null &
+  LOG_PID=$!
+  set +m
+fi
+trap '_on_signal' TERM INT
+[ "$_log_start_cancelled" = false ] || _on_signal
 
 while true; do
   NOW=$(date +%s)

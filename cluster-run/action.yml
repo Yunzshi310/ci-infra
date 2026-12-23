@@ -54,7 +54,7 @@ inputs:
     required: false
     default: ''
   startup_timeout_minutes:
-    description: 'Optional minutes allowed after PodScheduled for image pull and container startup before execution_timeout_minutes begins (requires execution_timeout_minutes).'
+    description: 'Optional minutes after all pods are scheduled for image pull and container startup (requires execution_timeout_minutes). If omitted, the startup window uses execution_timeout_minutes without increasing the overall cap of timeout_minutes plus execution_timeout_minutes.'
     required: false
     default: ''
   host_volumes:
